@@ -1,6 +1,7 @@
 #!/bin/bash
 # make-dmg.sh — 把 solomd GPUI 版打成 macOS ARM 的 .app + .dmg（本地安装用）。
 # 用法：cd gpui && scripts/make-dmg.sh
+#      OUT=~/Desktop/dmg scripts/make-dmg.sh   # 换输出目录（默认 target/dmg）
 # 产物：target/dmg/Solomd.app 与 target/dmg/Solomd-aarch64.dmg（ad-hoc 签名，
 # 首次打开右键 → 打开 绕过 Gatekeeper；runtime_shaders 使首启稍慢）。
 set -euo pipefail
@@ -8,7 +9,7 @@ cd "$(dirname "$0")/.."
 
 APP_NAME="Solomd"
 BIN="target/release/solomd"
-OUT="target/dmg"
+OUT="${OUT:-target/dmg}"
 PLIST="$OUT/$APP_NAME.app/Contents/Info.plist"
 
 [ -f "$BIN" ] || { echo "先构建：cargo build --release -p solomd-app"; exit 1; }

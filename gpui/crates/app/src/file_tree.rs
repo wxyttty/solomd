@@ -32,6 +32,9 @@ pub enum TreeEvent {
     Moved { old: PathBuf, new: PathBuf },
     /// 文件/目录已删除 → Workspace 关掉对应已开标签。
     Deleted(PathBuf),
+    /// 请求换库（选另一个文件夹当笔记库）→ Workspace 弹目录选择器。
+    /// 换库要重建整个 Workspace（各面板构造时都拷了 Vault），所以由组合层做。
+    PickVault,
 }
 
 /// 行内编辑的三种形态（上游 FileTree.vue editing.kind 的 Rust 版）。
@@ -58,8 +61,9 @@ pub struct FileTreePanel {
     /// 行内编辑（新建/重命名）进行中。
     editing: Option<TreeEdit>,
     edit_input: gpui::Entity<InputState>,
-    /// 待删除确认的路径（AlertDialog 打开中）。
-    delete_target: Option<PathBuf>,
+
+    /// 最近一次删除失败的原因（显示在工具栏下方；只走 stderr 时用户看不到）。
+    delete_error: Option<SharedString>,
 }
 
 impl FileTreePanel {
@@ -90,7 +94,8 @@ impl FileTreePanel {
             selected: None,
             editing: None,
             edit_input,
-            delete_target: None,
+
+            delete_error: None,
         }
     }
 
@@ -228,8 +233,14 @@ impl FileTreePanel {
                     this.selected = None;
                 }
                 match r {
-                    Ok(()) => cx.emit(TreeEvent::Deleted(path)),
-                    Err(e) => eprintln!("[tree] 删除失败: {e}"),
+                    Ok(()) => {
+                        eprintln!("[tree] 删除成功 {path:?}");
+                        cx.emit(TreeEvent::Deleted(path));
+                    }
+                    Err(e) => {
+                        eprintln!("[tree] 删除失败: {e}");
+                        this.delete_error = Some(SharedString::from(format!("删除失败：{e}")));
+                    }
                 }
                 cx.notify();
             });
@@ -398,13 +409,19 @@ impl FileTreePanel {
                         let w = weak.clone();
                         m = m.item(
                             gpui_component::menu::PopupMenuItem::new("删除").on_click(
-                                move |_, _window, cx| {
-                                    if let Some(tree) = w.upgrade() {
-                                        let _ = tree.update(cx, |tree, cx| {
-                                            tree.delete_target = Some(p4.clone());
-                                            cx.notify();
+                                move |_, window, cx| {
+                                    eprintln!("[tree] 菜单点击删除 {p4:?}");
+                                    let target = p4.clone();
+                                    let weak = w.clone();
+                                    let Some(tree) = weak.upgrade() else { return };
+                                    // 菜单项的 on_click 在菜单自身的 dismiss 流程里，
+                                    // 同步开模态会被这次 dismiss 一并关掉。defer 到
+                                    // 下一轮，等菜单收干净再开。
+                                    let _ = tree.update(cx, |_this, ctx| {
+                                        ctx.defer_in(window, move |_this, window, cx| {
+                                            open_delete_dialog(&target, weak, window, cx);
                                         });
-                                    }
+                                    });
                                 },
                             ),
                         );
@@ -482,7 +499,7 @@ impl Panel for FileTreePanel {
 }
 
 impl Render for FileTreePanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let mut rows = Vec::new();
         self.walk(Path::new(""), 0, &mut rows, cx);
@@ -494,6 +511,13 @@ impl Render for FileTreePanel {
             .gap_1()
             .border_b_1()
             .border_color(theme.border)
+            .child(
+                Button::new("tree-vault")
+                    .label("库")
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(TreeEvent::PickVault))),
+            )
             .child(
                 Button::new("tree-hidden")
                     .label(if self.show_hidden { "隐 ✓" } else { "隐" })
@@ -520,6 +544,29 @@ impl Render for FileTreePanel {
                         this.start_edit(TreeEdit::NewFile { parent }, "untitled.md", window, cx);
                     })),
             );
+
+        // 删除失败提示条（否则错误只在 stderr，界面看起来"没反应"）。
+        let error_row = self.delete_error.clone().map(|msg| {
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .child(div().flex_1().min_w_0().child(msg))
+                .child(
+                    Button::new("tree-err-dismiss")
+                        .label("✕")
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.delete_error = None;
+                            cx.notify();
+                        })),
+                )
+        });
 
         // 行内编辑行（新建/重命名共用）。
         let edit_row = self.editing.is_some().then(|| {
@@ -556,82 +603,65 @@ impl Render for FileTreePanel {
                 )
         });
 
-        // 删除确认：AlertDialog（window.open_alert_dialog，模态）。
-        if let Some(target) = self.delete_target.clone() {
-            let name = target
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let is_dir = target.is_dir();
-            self.delete_target = None;
-            window_open_delete_dialog(&name, is_dir, target, window, cx);
-        }
         div()
             .id("file-tree")
             .size_full()
             .overflow_y_scroll()
             .py_1()
             .child(toolbar)
+            .children(error_row)
             .children(edit_row)
             .children(rows)
     }
 }
 
-/// 打开删除确认 AlertDialog。确认 → do_delete；取消/关闭 → 清状态。
-/// （Render 里调用，每帧幂等：delete_target 只在菜单点击时置位。）
-fn window_open_delete_dialog(
-    name: &str,
-    is_dir: bool,
-    target: PathBuf,
+/// 打开删除确认 AlertDialog（在菜单点击回调里直接调用）。
+///
+/// 以前是在 render 里看到 delete_target 后 `cx.defer_in` 再开——那是每帧
+/// 副作用，且 defer 里再 open_dialog 有多余一跳，对话框不出现时很难定位。
+/// 菜单 on_click 本身就带 `&mut Window` + `&mut App`，直接开即可。
+fn open_delete_dialog(
+    target: &Path,
+    weak: gpui::WeakEntity<FileTreePanel>,
     window: &mut Window,
-    cx: &mut Context<FileTreePanel>,
+    cx: &mut gpui::App,
 ) {
-    let what = if is_dir { "文件夹" } else { "文件" }.to_string();
-    let name = name.to_string();
-    let weak = cx.entity().downgrade();
-    let target2 = target.clone();
-    cx.defer_in(window, move |_this: &mut FileTreePanel, window: &mut Window, cx: &mut Context<FileTreePanel>| {
-        let weak_ok = weak.clone();
-        let weak_cancel = weak.clone();
-        let target_ok = target2.clone();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let what = what.clone();
-            let name = name.clone();
-            alert
-                .title(format!("删除{what}"))
-                .description(format!("“{name}” 将移入废纸篓。"))
-                .show_cancel(true)
-                .button_props(
-                    gpui_component::dialog::DialogButtonProps::default()
-                        .ok_text("删除")
-                        .ok_variant(gpui_component::button::ButtonVariant::Danger),
-                )
-                .on_ok({
-                    let weak_ok = weak_ok.clone();
-                    let target_ok = target_ok.clone();
-                    move |_, _, cx| {
-                        if let Some(tree) = weak_ok.upgrade() {
-                            let _ = tree.update(cx, |tree, cx| {
-                                tree.delete_target = None;
-                                tree.do_delete(target_ok.clone(), cx);
-                            });
-                        }
-                        true
-                    }
-                })
-                .on_cancel({
-                    let weak_cancel = weak_cancel.clone();
-                    move |_, _, _cx| {
-                        if let Some(tree) = weak_cancel.upgrade() {
-                            let _ = tree.update(_cx, |tree, cx| {
-                                tree.delete_target = None;
-                                cx.notify();
-                            });
-                        }
-                        true
-                    }
-                })
-        });
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let what = if target.is_dir() { "文件夹" } else { "文件" }.to_string();
+    let target = target.to_path_buf();
+    eprintln!("[tree] 打开删除对话框 {target:?}");
+    let weak_ok = weak.clone();
+    let weak_cancel = weak;
+    let target_ok = target;
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let what = what.clone();
+        let name = name.clone();
+        let weak_ok = weak_ok.clone();
+        let weak_cancel = weak_cancel.clone();
+        let target_ok = target_ok.clone();
+        alert
+            .title(format!("删除{what}"))
+            .description(format!("“{name}” 将移入废纸篓。"))
+            .show_cancel(true)
+            .button_props(
+                gpui_component::dialog::DialogButtonProps::default()
+                    .ok_text("删除")
+                    .ok_variant(gpui_component::button::ButtonVariant::Danger),
+            )
+            .on_ok(move |_, _, cx| {
+                eprintln!("[tree] 对话框确认");
+                if let Some(tree) = weak_ok.upgrade() {
+                    let _ = tree.update(cx, |tree, cx| tree.do_delete(target_ok.clone(), cx));
+                }
+                true
+            })
+            .on_cancel(move |_, _, _cx| {
+                let _ = weak_cancel.upgrade();
+                true
+            })
     });
 }
 

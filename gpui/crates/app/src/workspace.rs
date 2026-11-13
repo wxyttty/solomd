@@ -139,6 +139,7 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            TreeEvent::PickVault => this.pick_vault(window, cx),
             TreeEvent::Deleted(path) => {
                 // 删除后关掉对应已开标签（含目录下子树）：dock remove_panel
                 // （on_removed 回调会 defer 清 tabs 列表，防重入 panic）。
@@ -594,6 +595,45 @@ impl Workspace {
             Ok(path) => self.open_note(path, window, cx),
             Err(e) => eprintln!("[new] {e}"),
         }
+    }
+
+    /// 换库：弹目录选择器 → 记住新库 → 重启进程打开它。
+    ///
+    /// 为什么不原地换：各面板构造时都拷了一份 `Vault`，且
+    /// `workspace_index` 是进程级单例（info/tasks 面板共享守卫），
+    /// 原地换库等于重建整个 Workspace 实体。重启是等价且风险最小的做法。
+    ///
+    /// 单实例锁占的是本机端口，要等本进程退出才释放；所以由 `/bin/sh`
+    /// 等在 PID 消失后再 exec 新进程，否则新实例会因 bind 失败自杀。
+    fn pick_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择笔记库文件夹".into()),
+        });
+        cx.spawn_in(window, async move |_this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            let dir = dir.canonicalize().unwrap_or(dir);
+            let cfg = solomd_core::deps::CorePaths::default_paths().config_dir;
+            let _ = std::fs::create_dir_all(&cfg);
+            let _ = std::fs::write(cfg.join("last-vault"), dir.to_string_lossy().as_bytes());
+            if let Ok(exe) = std::env::current_exe() {
+                let pid = std::process::id();
+                let script = format!(
+                    "while kill -0 {pid} 2>/dev/null; do sleep 0.1; done; exec {} {}",
+                    sh_quote(&exe.to_string_lossy()),
+                    sh_quote(&dir.to_string_lossy()),
+                );
+                let _ = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .spawn();
+            }
+            let _ = cx.update(|_window, cx| cx.quit());
+        })
+        .detach();
     }
 
     /// ⌘O 导入：平台文件选择器 → core convert_file_to_markdown →
@@ -1246,6 +1286,14 @@ impl Render for Workspace {
             // 否则卡片被不透明的 dock 区域盖住（只有无背景的顶栏透出遮罩）。
             .child(self.render_palette_overlay(window, cx))
             .child(self.render_export_overlay(window, cx))
+            // gpui-component 的 dialog/sheet 层不在 Root::render 里画，要宿主
+            // 视图自己调这两个静态方法取出来挂上（vendored 版本的
+            // Root::render 只渲染 view + tooltip + native menu）。漏了这一步，
+            // 任何 window.open_alert_dialog / open_dialog 都会"静默成功但看不见"。
+            // 放在最后：模态在 palette/导出浮层之上。
+            .children(gpui_component::Root::render_notification_layer(window, cx))
+            .children(gpui_component::Root::render_sheet_layer(window, cx))
+            .children(gpui_component::Root::render_dialog_layer(window, cx))
     }
 
 }
@@ -1412,4 +1460,9 @@ impl Workspace {
             )
             .into_any_element()
     }
+}
+
+/// 单引号包裹 shell 参数（内部单引号转义为 `'\''`）。
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
