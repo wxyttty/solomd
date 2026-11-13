@@ -23,6 +23,8 @@ pub struct SyncPanel {
     wd_path: Entity<InputState>,
     wd_passphrase: Entity<InputState>,
     wd_status: SharedString,
+    /// 根目录散落文件按类型归档到 笔记文档/图片素材/文献附件。
+    wd_categorize: bool,
     /// WebDAV 操作进行中（防重入）。
     wd_busy: bool,
 }
@@ -62,6 +64,7 @@ impl SyncPanel {
                 InputState::new(window, cx).placeholder("端到端加密口令（留空 = 不加密）")
             }),
             wd_status: "未配置".into(),
+            wd_categorize: false,
             wd_busy: false,
         }
     }
@@ -112,49 +115,15 @@ impl SyncPanel {
 
     /// WebDAV：上传整个笔记库。
     fn webdav_push(&mut self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.wd_busy {
-            return;
-        }
-        let (url, user, pass, path, passphrase) = self.webdav_config(cx);
-        let workspace = self.vault.root.to_string_lossy().to_string();
-        let encrypted = !passphrase.trim().is_empty();
-        self.wd_busy = true;
-        self.wd_status = if encrypted {
-            "加密上传中…".into()
-        } else {
-            "上传中…".into()
-        };
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let r = solomd_core::rt::spawn(async move {
-                webdav_sync::webdav_push_workspace(
-                    workspace,
-                    url,
-                    user,
-                    pass,
-                    path,
-                    Some(encrypted),
-                    Some(passphrase),
-                )
-                .await
-            })
-            .await;
-            let _ = this.update_in(cx, |panel, window, cx| {
-                panel.wd_busy = false;
-                panel.wd_status = match r {
-                    Ok(Ok(res)) => SharedString::from(res.message),
-                    Ok(Err(e)) => SharedString::from(format!("上传失败：{e}")),
-                    Err(e) => SharedString::from(format!("任务失败：{e}")),
-                };
-                window.refresh();
-                cx.notify();
-            });
-        })
-        .detach();
+        self.webdav_run(true, window, cx);
     }
 
-    /// WebDAV：下载整个笔记库（覆盖同名本地文件）。
     fn webdav_pull(&mut self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.webdav_run(false, window, cx);
+    }
+
+    /// 上传/下载统一入口：起一个进度泵把 core 的进度回调转成状态行。
+    fn webdav_run(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.wd_busy {
             return;
         }
@@ -162,27 +131,60 @@ impl SyncPanel {
         let workspace = self.vault.root.to_string_lossy().to_string();
         let encrypted = !passphrase.trim().is_empty();
         self.wd_busy = true;
-        self.wd_status = "下载中…".into();
+        self.wd_status = if push { "上传中…".into() } else { "下载中…".into() };
         cx.notify();
+
+        // core 的进度回调是 Send 的，碰不到实体，走 channel + 泵任务。
+        let (tx, rx) = std::sync::mpsc::channel::<solomd_core::webdav_sync::SyncProgress>();
+        let tx_keep = tx.clone();
+        let opts = solomd_core::webdav_sync::SyncOptions {
+            encrypted: Some(encrypted),
+            passphrase: Some(passphrase),
+            categorize_loose_files: self.wd_categorize,
+            max_versions: 0,
+            progress: Some(std::sync::Arc::new(move |p| {
+                let _ = tx.send(p);
+            })),
+        };
+
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let Some(panel) = this.upgrade() else { break };
+                let mut latest = None;
+                while let Ok(p) = rx.try_recv() {
+                    latest = Some(p);
+                }
+                let Some(p) = latest else { break };
+                let text = format!("{} {}/{} · {}", p.direction, p.current, p.total, p.message);
+                let _ = panel.update_in(cx, |panel, window, cx| {
+                    panel.wd_status = SharedString::from(text);
+                    window.refresh();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
         cx.spawn_in(window, async move |this, cx| {
             let r = solomd_core::rt::spawn(async move {
-                webdav_sync::webdav_pull_workspace(
-                    workspace,
-                    url,
-                    user,
-                    pass,
-                    path,
-                    Some(encrypted),
-                    Some(passphrase),
-                )
-                .await
+                if push {
+                    webdav_sync::webdav_push_workspace_ex(workspace, url, user, pass, path, opts)
+                        .await
+                } else {
+                    webdav_sync::webdav_pull_workspace_ex(workspace, url, user, pass, path, opts)
+                        .await
+                }
             })
             .await;
+            drop(tx_keep);
             let _ = this.update_in(cx, |panel, window, cx| {
                 panel.wd_busy = false;
                 panel.wd_status = match r {
                     Ok(Ok(res)) => SharedString::from(res.message),
-                    Ok(Err(e)) => SharedString::from(format!("下载失败：{e}")),
+                    Ok(Err(e)) => SharedString::from(format!("失败：{e}")),
                     Err(e) => SharedString::from(format!("任务失败：{e}")),
                 };
                 window.refresh();
@@ -423,6 +425,16 @@ impl Render for SyncPanel {
                     .child(
                         h_flex()
                             .gap_1p5()
+                            .child(
+                                Button::new("webdav-categorize")
+                                    .label(if self.wd_categorize { "分类归档 ✓" } else { "分类归档" })
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.wd_categorize = !this.wd_categorize;
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 Button::new("webdav-test")
                                     .label(if self.wd_busy { "…" } else { "测试连接" })

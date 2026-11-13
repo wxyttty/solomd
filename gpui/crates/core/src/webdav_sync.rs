@@ -7,7 +7,7 @@
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,6 +28,160 @@ pub struct CloudVaultManifest {
     pub salt: String,
     pub kdf: crate::crypto::KdfParams,
     pub probe: String,
+}
+
+/// 本地 workspace 目录名（云盘上给库建同名子目录用）。
+pub fn workspace_folder_name(workspace: &Path) -> String {
+    workspace
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Notes".to_string())
+}
+
+/// 远程根目录：(可选)自动给库建同名子目录。
+pub fn resolve_remote_workspace_dir(base_remote_dir: &str, workspace: &Path, auto_subdir: bool) -> String {
+    let trimmed = base_remote_dir.trim().replace('\\', "/");
+    let trimmed = trimmed.trim_matches('/');
+    let mut base = if trimmed.is_empty() {
+        "/SoloMD".to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    if auto_subdir {
+        let suffix = format!("/{}", workspace_folder_name(workspace));
+        if !base.ends_with(&suffix) {
+            base.push_str(&suffix);
+        }
+    }
+    base
+}
+
+/// 本地相对路径 → 云端相对路径。
+///
+/// 已在子目录里的文件原样保留层级；只有**根目录下的散落文件**会被分到
+/// 笔记文档/图片素材/文献附件（`categorize_loose_files` 打开时）。
+pub fn map_categorized_rel_path(rel_path: &str, categorize_loose_files: bool) -> String {
+    let normalized = rel_path.replace('\\', "/");
+    let clean = normalized.trim_matches('/');
+    if !categorize_loose_files || clean.contains('/') {
+        return clean.to_string();
+    }
+    let ext = Path::new(clean)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "md" | "markdown" | "mdown" | "mkd" | "txt" => format!("笔记文档/{clean}"),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => format!("图片素材/{clean}"),
+        "pdf" | "bib" | "csl" => format!("文献附件/{clean}"),
+        _ => clean.to_string(),
+    }
+}
+
+/// 云端相对路径 → 本地相对路径（map 的逆操作）。
+pub fn unmap_categorized_rel_path(remote_rel: &str, categorize_loose_files: bool) -> String {
+    let clean = remote_rel.replace('\\', "/");
+    let clean = clean.trim_matches('/');
+    if !categorize_loose_files {
+        return clean.to_string();
+    }
+    for prefix in ["笔记文档/", "图片素材/", "文献附件/"] {
+        if let Some(rest) = clean.strip_prefix(prefix)
+            && !rest.contains('/')
+            && !rest.is_empty()
+        {
+            return rest.to_string();
+        }
+    }
+    clean.to_string()
+}
+
+/// 本地基线清单（`.solomd-sync/manifest.json`）：上次同步完成时各文件的
+/// sha256。拉取时用它做三方比较——基线 == 远端说明只有本地改了（保留本地），
+/// 基线 != 本地说明双方都改了（写冲突副本）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SyncFolderManifest {
+    pub version: u8,
+    pub workspace_name: String,
+    pub updated_at: i64,
+    pub encrypted: bool,
+    #[serde(default)]
+    pub files: BTreeMap<String, SyncFileManifestEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncFileManifestEntry {
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+const SYNC_MANIFEST_REL: &str = ".solomd-sync/manifest.json";
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn read_base_manifest(workspace: &Path) -> Option<SyncFolderManifest> {
+    let path = workspace.join(SYNC_MANIFEST_REL);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub fn write_base_manifest(workspace: &Path, manifest: &SyncFolderManifest) {
+    let path = workspace.join(SYNC_MANIFEST_REL);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(manifest) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// 同步进度（方向 + 计数 + 一句话）。UI 侧用回调接收。
+#[derive(Debug, Clone)]
+pub struct SyncProgress {
+    pub direction: &'static str,
+    pub current: usize,
+    pub total: usize,
+    pub message: String,
+}
+
+pub type ProgressFn = std::sync::Arc<dyn Fn(SyncProgress) + Send + Sync>;
+
+fn report(progress: &Option<ProgressFn>, direction: &'static str, current: usize, total: usize, message: impl Into<String>) {
+    if let Some(cb) = progress {
+        cb(SyncProgress { direction, current, total, message: message.into() });
+    }
+}
+
+/// 同步选项（默认值等于旧的单参数行为）。
+#[derive(Clone, Default)]
+pub struct SyncOptions {
+    pub encrypted: Option<bool>,
+    pub passphrase: Option<String>,
+    /// 根目录散落文件按类型分到 笔记文档/图片素材/文献附件。
+    pub categorize_loose_files: bool,
+    /// 拉取冲突时保留的版本数；0 → DEFAULT_MAX_VERSIONS。
+    pub max_versions: usize,
+    pub progress: Option<ProgressFn>,
+}
+
+impl SyncOptions {
+    fn max_versions(&self) -> usize {
+        if self.max_versions == 0 {
+            crate::file_versions::DEFAULT_MAX_VERSIONS
+        } else {
+            self.max_versions
+        }
+    }
 }
 
 fn create_vault_manifest(passphrase: &str) -> Result<(CloudVaultManifest, [u8; 32]), String> {
@@ -433,6 +587,23 @@ pub async fn webdav_push_workspace(
     encrypted: Option<bool>,
     passphrase: Option<String>,
 ) -> Result<WebdavSyncResult, String> {
+    let opts = SyncOptions {
+        encrypted,
+        passphrase,
+        ..Default::default()
+    };
+    webdav_push_workspace_ex(workspace, url, username, password, remote_path, opts).await
+}
+
+/// 带选项的上传：分类目录 + 进度回调 + 写本地基线清单。
+pub async fn webdav_push_workspace_ex(
+    workspace: String,
+    url: String,
+    username: String,
+    password: String,
+    remote_path: String,
+    opts: SyncOptions,
+) -> Result<WebdavSyncResult, String> {
     let ws_path = PathBuf::from(workspace.trim());
     if !ws_path.is_dir() {
         return Err("Open a workspace folder before syncing".into());
@@ -441,8 +612,8 @@ pub async fn webdav_push_workspace(
         return Err("Configure WebDAV server URL in Settings › Sync first".into());
     }
 
-    let use_encryption = encrypted.unwrap_or(false);
-    let pass_str = passphrase.unwrap_or_default();
+    let use_encryption = opts.encrypted.unwrap_or(false);
+    let pass_str = opts.passphrase.clone().unwrap_or_default();
 
     let mut files = Vec::new();
     collect_local_files(&ws_path, &ws_path, &mut files);
@@ -459,6 +630,9 @@ pub async fn webdav_push_workspace(
         &mut created_dirs,
     )
     .await?;
+
+    let total = files.len();
+    report(&opts.progress, "upload", 0, total, "准备上传");
 
     let enc_key: Option<[u8; 32]> = if use_encryption {
         let manifest_url = build_target_url(&url, &remote_path, VAULT_MANIFEST_NAME);
@@ -498,8 +672,11 @@ pub async fn webdav_push_workspace(
     };
 
     let mut uploaded = 0usize;
+    let mut manifest_files: BTreeMap<String, SyncFileManifestEntry> = BTreeMap::new();
     for (rel, full_path) in files {
-        if let Some((parent, _)) = rel.rsplit_once('/') {
+        // 云端落点可能与本地不同（散落文件分类归档）。
+        let remote_rel = map_categorized_rel_path(&rel, opts.categorize_loose_files);
+        if let Some((parent, _)) = remote_rel.rsplit_once('/') {
             ensure_remote_dir(
                 &client,
                 &url,
@@ -513,11 +690,20 @@ pub async fn webdav_push_workspace(
         }
         let plain_bytes = std::fs::read(&full_path)
             .map_err(|e| format!("Failed to read {rel}: {e}"))?;
+        manifest_files.insert(
+            rel.clone(),
+            SyncFileManifestEntry {
+                sha256: crate::file_versions::sha256_hex(&plain_bytes),
+                size: plain_bytes.len() as u64,
+                updated_at: now_unix_secs(),
+            },
+        );
         let (remote_rel, upload_bytes) = if let Some(ref key) = enc_key {
+            // AAD 用**本地**相对路径：云端布局（分类目录）变化不影响解密。
             let cipher = crate::crypto::encrypt_bytes(key, &rel, &plain_bytes)?;
-            (format!("{rel}.enc"), cipher)
+            (format!("{remote_rel}.enc"), cipher)
         } else {
-            (rel.clone(), plain_bytes)
+            (remote_rel.clone(), plain_bytes)
         };
         let file_url = build_target_url(&url, &remote_path, &remote_rel);
         let resp = client
@@ -537,7 +723,27 @@ pub async fn webdav_push_workspace(
             return Err(format!("Upload failed for {remote_rel} (HTTP {code})"));
         }
         uploaded += 1;
+        report(
+            &opts.progress,
+            "upload",
+            uploaded,
+            total,
+            format!("已上传 {uploaded}/{total}"),
+        );
     }
+
+    // 记基线：下次拉取靠它区分"只有本地改了"和"双方都改了"。
+    write_base_manifest(
+        &ws_path,
+        &SyncFolderManifest {
+            version: 1,
+            workspace_name: workspace_folder_name(&ws_path),
+            updated_at: now_unix_secs(),
+            encrypted: use_encryption,
+            files: manifest_files,
+        },
+    );
+    report(&opts.progress, "upload", total, total, "上传完成");
 
     let msg = if use_encryption {
         format!("已端到端加密上传 {uploaded} 个文件到 WebDAV (Encrypted & uploaded {uploaded} files)")
@@ -552,6 +758,67 @@ pub async fn webdav_push_workspace(
     })
 }
 
+enum ApplyOutcome {
+    Written,
+    Skipped,
+    Conflict,
+}
+
+/// 三方比较后决定：跳过 / 备份后覆盖 / 写冲突副本。
+///
+/// 基线清单（上次同步时的 sha）是判断依据：
+/// - 本地 == 远端：跳过
+/// - 基线 == 远端：只有本地改了 → 保留本地
+/// - 基线 != 本地：双方都改了 → 先把本地内容另存（版本快照 + 冲突副本），再写远端
+/// - 其余（本地没改）：备份一份再覆盖
+fn apply_pulled_file(
+    ws: &Path,
+    local_rel: &str,
+    bytes: &[u8],
+    base: Option<&SyncFolderManifest>,
+    max_versions: usize,
+) -> Result<ApplyOutcome, String> {
+    let target = ws.join(local_rel);
+    let mut outcome = ApplyOutcome::Written;
+    if let Ok(existing) = std::fs::read(&target) {
+        if existing == bytes {
+            return Ok(ApplyOutcome::Skipped);
+        }
+        let local_sha = crate::file_versions::sha256_hex(&existing);
+        let remote_sha = crate::file_versions::sha256_hex(bytes);
+        let base_sha = base
+            .and_then(|m| m.files.get(local_rel))
+            .map(|e| e.sha256.as_str());
+        if base_sha == Some(remote_sha.as_str()) {
+            return Ok(ApplyOutcome::Skipped);
+        }
+        if base_sha != Some(local_sha.as_str()) {
+            let _ = crate::file_versions::save_version_snapshot(
+                ws,
+                local_rel,
+                &existing,
+                "WebDAV 多端冲突备份 (本地修改)",
+                max_versions,
+            );
+            let _ = crate::file_versions::write_conflict_copy(ws, local_rel, &existing, "本地修改");
+            outcome = ApplyOutcome::Conflict;
+        } else {
+            let _ = crate::file_versions::save_version_snapshot(
+                ws,
+                local_rel,
+                &existing,
+                "WebDAV 拉取覆盖前备份",
+                max_versions,
+            );
+        }
+    }
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&target, bytes).map_err(|e| format!("Write error for {local_rel}: {e}"))?;
+    Ok(outcome)
+}
+
 pub async fn webdav_pull_workspace(
     workspace: String,
     url: String,
@@ -560,6 +827,23 @@ pub async fn webdav_pull_workspace(
     remote_path: String,
     encrypted: Option<bool>,
     passphrase: Option<String>,
+) -> Result<WebdavSyncResult, String> {
+    let opts = SyncOptions {
+        encrypted,
+        passphrase,
+        ..Default::default()
+    };
+    webdav_pull_workspace_ex(workspace, url, username, password, remote_path, opts).await
+}
+
+/// 带选项的下载：分类目录反解 + 三方冲突处理 + 进度回调。
+pub async fn webdav_pull_workspace_ex(
+    workspace: String,
+    url: String,
+    username: String,
+    password: String,
+    remote_path: String,
+    opts: SyncOptions,
 ) -> Result<WebdavSyncResult, String> {
     let ws_path = PathBuf::from(workspace.trim());
     if !ws_path.is_dir() {
@@ -570,9 +854,11 @@ pub async fn webdav_pull_workspace(
     }
 
     let client = build_client()?;
-    let pass_str = passphrase.unwrap_or_default();
+    let pass_str = opts.passphrase.clone().unwrap_or_default();
+    let base_manifest = read_base_manifest(&ws_path);
+    let max_v = opts.max_versions();
 
-    // Check if the remote folder has a `solomd-vault.json` encrypted manifest.
+    // 远端若有 solomd-vault.json，说明是加密库。
     let manifest_url = build_target_url(&url, &remote_path, VAULT_MANIFEST_NAME);
     let manifest_resp = client
         .get(&manifest_url)
@@ -585,14 +871,14 @@ pub async fn webdav_pull_workspace(
             let text = r.text().await.unwrap_or_default();
             if let Ok(manifest) = serde_json::from_str::<CloudVaultManifest>(&text) {
                 Some(unlock_vault_manifest(&manifest, &pass_str)?)
-            } else if encrypted.unwrap_or(false) {
+            } else if opts.encrypted.unwrap_or(false) {
                 return Err("远程网盘未找到有效的加密元数据 solomd-vault.json".into());
             } else {
                 None
             }
         }
         _ => {
-            if encrypted.unwrap_or(false) {
+            if opts.encrypted.unwrap_or(false) {
                 return Err("远程网盘尚未初始化加密库 (Remote encrypted vault not found — push first)".into());
             }
             None
@@ -601,11 +887,13 @@ pub async fn webdav_pull_workspace(
 
     let propfind = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
 
-    // Breadth-first `Depth: 1` traversal (works on all WebDAV servers including
-    // 坚果云 Nutstore and Nextcloud, which reject `Depth: infinity`).
     let mut queue: Vec<String> = vec![String::new()];
     let mut visited_dirs: HashSet<String> = HashSet::new();
     let mut downloaded = 0usize;
+    let mut skipped = 0usize;
+    let mut conflicts = 0usize;
+    let mut seen = 0usize;
+    let mut manifest_files: BTreeMap<String, SyncFileManifestEntry> = BTreeMap::new();
 
     while let Some(rel_dir) = queue.pop() {
         if !visited_dirs.insert(rel_dir.clone()) {
@@ -638,7 +926,6 @@ pub async fn webdav_pull_workspace(
         let xml = resp.text().await.unwrap_or_default();
         let entries = parse_propfind_xml(&xml);
         for (idx, (href, is_collection)) in entries.into_iter().enumerate() {
-            // The first entry in Depth:1 response is typically the directory itself.
             let decoded = percent_decode(&href);
             let trimmed_href = decoded.trim_end_matches('/');
             let Some(leaf) = trimmed_href.rsplit('/').next() else {
@@ -659,67 +946,111 @@ pub async fn webdav_pull_workspace(
                 if !should_skip_dir(leaf) && visited_dirs.len() < 200 {
                     queue.push(child_rel);
                 }
-            } else if let Some(plain_rel) = child_rel.strip_suffix(".enc") {
+                continue;
+            }
+
+            // 加密库的云端文件名带 .enc；远端布局可能是分类目录，先反解回本地相对路径。
+            let (remote_rel, encrypted_file) = match child_rel.strip_suffix(".enc") {
+                Some(stripped) => (stripped.to_string(), true),
+                None => (child_rel.clone(), false),
+            };
+            let local_rel = unmap_categorized_rel_path(&remote_rel, opts.categorize_loose_files);
+            // 冲突副本不参与同步（否则会互相生成副本）。
+            if local_rel.contains(" (冲突副本 ") {
+                continue;
+            }
+            let local_target = ws_path.join(&local_rel);
+            if !should_sync_file(&local_target) {
+                continue;
+            }
+
+            let file_url = build_target_url(&url, &remote_path, &child_rel);
+            let get_resp = client
+                .get(&file_url)
+                .basic_auth(username.trim(), Some(password.as_str()))
+                .send()
+                .await
+                .map_err(|e| format!("Failed to download {child_rel}: {e}"))?;
+            if !get_resp.status().is_success() {
+                continue;
+            }
+            let raw = get_resp
+                .bytes()
+                .await
+                .map_err(|e| format!("Read error for {child_rel}: {e}"))?
+                .to_vec();
+
+            let plain = if encrypted_file {
                 let Some(ref key) = enc_key else {
                     continue;
                 };
-                let local_target = ws_path.join(plain_rel);
-                if !should_sync_file(&local_target) {
-                    continue;
-                }
-                let file_url = build_target_url(&url, &remote_path, &child_rel);
-                let get_resp = client
-                    .get(&file_url)
-                    .basic_auth(username.trim(), Some(password.as_str()))
-                    .send()
-                    .await
-                    .map_err(|e| format!("Failed to download {child_rel}: {e}"))?;
-                if get_resp.status().is_success() {
-                    let cipher_bytes = get_resp
-                        .bytes()
-                        .await
-                        .map_err(|e| format!("Read error for {child_rel}: {e}"))?;
-                    let plain_bytes = crate::crypto::decrypt_bytes(key, plain_rel, &cipher_bytes)?;
-                    if let Some(parent) = local_target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                // AAD = 本地相对路径（上传时也这么算）。
+                match crate::crypto::decrypt_bytes(key, &local_rel, &raw) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("[webdav] 解密失败 {local_rel}: {e}");
+                        continue;
                     }
-                    std::fs::write(&local_target, &plain_bytes)
-                        .map_err(|e| format!("Write error for {plain_rel}: {e}"))?;
-                    downloaded += 1;
                 }
             } else {
-                let local_target = ws_path.join(&child_rel);
-                if !should_sync_file(&local_target) {
-                    continue;
-                }
-                let file_url = build_target_url(&url, &remote_path, &child_rel);
-                let get_resp = client
-                    .get(&file_url)
-                    .basic_auth(username.trim(), Some(password.as_str()))
-                    .send()
-                    .await
-                    .map_err(|e| format!("Failed to download {child_rel}: {e}"))?;
-                if get_resp.status().is_success() {
-                    if let Some(parent) = local_target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let bytes = get_resp
-                        .bytes()
-                        .await
-                        .map_err(|e| format!("Read error for {child_rel}: {e}"))?;
-                    std::fs::write(&local_target, &bytes)
-                        .map_err(|e| format!("Write error for {child_rel}: {e}"))?;
+                raw
+            };
+
+            seen += 1;
+            match apply_pulled_file(&ws_path, &local_rel, &plain, base_manifest.as_ref(), max_v) {
+                Ok(ApplyOutcome::Written) => downloaded += 1,
+                Ok(ApplyOutcome::Skipped) => skipped += 1,
+                Ok(ApplyOutcome::Conflict) => {
+                    conflicts += 1;
                     downloaded += 1;
                 }
+                Err(e) => {
+                    eprintln!("[webdav] 写入失败 {local_rel}: {e}");
+                    continue;
+                }
             }
+            manifest_files.insert(
+                local_rel.clone(),
+                SyncFileManifestEntry {
+                    sha256: crate::file_versions::sha256_hex(&plain),
+                    size: plain.len() as u64,
+                    updated_at: now_unix_secs(),
+                },
+            );
+            report(
+                &opts.progress,
+                "download",
+                seen,
+                seen + 1,
+                format!("已下载 {downloaded}，跳过 {skipped}，冲突 {conflicts}"),
+            );
         }
     }
 
-    let msg = if enc_key.is_some() {
-        format!("已从 WebDAV 下载并解密 {downloaded} 个文件 (Downloaded & decrypted {downloaded} files)")
+    // 合并基线：远端见过的文件更新为新 sha，没见到的旧条目保留（本地新增、
+    // 远端尚未同步的文件不该被下一次拉取当成"双方都改了"）。
+    let mut merged = base_manifest.unwrap_or_default();
+    merged.version = 1;
+    merged.workspace_name = workspace_folder_name(&ws_path);
+    merged.updated_at = now_unix_secs();
+    merged.encrypted = enc_key.is_some();
+    for (k, v) in manifest_files {
+        merged.files.insert(k, v);
+    }
+    write_base_manifest(&ws_path, &merged);
+    report(&opts.progress, "download", seen, seen, "下载完成");
+
+    let mut msg = if enc_key.is_some() {
+        format!("已从 WebDAV 下载并解密 {downloaded} 个文件")
     } else {
-        format!("Downloaded {downloaded} files from WebDAV")
+        format!("已从 WebDAV 下载 {downloaded} 个文件")
     };
+    if skipped > 0 {
+        msg.push_str(&format!("，跳过 {skipped} 个未变更"));
+    }
+    if conflicts > 0 {
+        msg.push_str(&format!("，{conflicts} 个冲突已另存副本"));
+    }
 
     Ok(WebdavSyncResult {
         uploaded: 0,
@@ -841,6 +1172,135 @@ mod tests {
         assert_eq!(unlocked, key);
         // 错误口令必须被 probe 拦住，而不是静默给出一把错钥匙。
         assert!(unlock_vault_manifest(&parsed, "wrong").is_err());
+    }
+
+    #[test]
+    fn categorize_maps_only_loose_files_and_round_trips() {
+        // 已在子目录里的原样保留层级
+        assert_eq!(map_categorized_rel_path("工作/周报.md", true), "工作/周报.md");
+        // 根目录散落文件按类型归档
+        assert_eq!(map_categorized_rel_path("a.md", true), "笔记文档/a.md");
+        assert_eq!(map_categorized_rel_path("p.PNG", true), "图片素材/p.PNG");
+        assert_eq!(map_categorized_rel_path("x.pdf", true), "文献附件/x.pdf");
+        assert_eq!(map_categorized_rel_path("other.xyz", true), "other.xyz");
+        // 关闭时不动
+        assert_eq!(map_categorized_rel_path("a.md", false), "a.md");
+        // 反解
+        for (local, remote) in [
+            ("a.md", "笔记文档/a.md"),
+            ("p.PNG", "图片素材/p.PNG"),
+            ("工作/周报.md", "工作/周报.md"),
+        ] {
+            let mapped = map_categorized_rel_path(local, true);
+            assert_eq!(mapped, remote);
+            assert_eq!(unmap_categorized_rel_path(&mapped, true), local);
+        }
+    }
+
+    #[test]
+    fn remote_workspace_dir_appends_library_subdir_once() {
+        let ws = Path::new("/tmp/MyNotes");
+        assert_eq!(resolve_remote_workspace_dir("", ws, false), "/SoloMD");
+        assert_eq!(resolve_remote_workspace_dir("", ws, true), "/SoloMD/MyNotes");
+        assert_eq!(
+            resolve_remote_workspace_dir("/dav/notes", ws, true),
+            "/dav/notes/MyNotes"
+        );
+        // 已经带了同名子目录就不重复追加
+        assert_eq!(
+            resolve_remote_workspace_dir("/dav/notes/MyNotes", ws, true),
+            "/dav/notes/MyNotes"
+        );
+    }
+
+    #[test]
+    fn three_way_apply_keeps_local_when_only_local_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::write(ws.join("a.md"), "本地改过的内容").unwrap();
+        // 基线 = 远端内容，说明只有本地改了 → 保留本地
+        let mut m = SyncFolderManifest::default();
+        m.files.insert(
+            "a.md".into(),
+            SyncFileManifestEntry {
+                sha256: crate::file_versions::sha256_hex(b"remote"),
+                size: 6,
+                updated_at: 0,
+            },
+        );
+        let out = apply_pulled_file(ws, "a.md", b"remote", Some(&m), 10).unwrap();
+        assert!(matches!(out, ApplyOutcome::Skipped));
+        assert_eq!(
+            std::fs::read_to_string(ws.join("a.md")).unwrap(),
+            "本地改过的内容"
+        );
+    }
+
+    #[test]
+    fn three_way_apply_writes_conflict_copy_when_both_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::write(ws.join("a.md"), "本地版").unwrap();
+        // 基线既不是本地也不是远端 → 双方都改了
+        let mut m = SyncFolderManifest::default();
+        m.files.insert(
+            "a.md".into(),
+            SyncFileManifestEntry {
+                sha256: crate::file_versions::sha256_hex(b"base"),
+                size: 4,
+                updated_at: 0,
+            },
+        );
+        let out = apply_pulled_file(ws, "a.md", "远端版".as_bytes(), Some(&m), 10).unwrap();
+        assert!(matches!(out, ApplyOutcome::Conflict));
+        // 远端覆盖了主文件
+        assert_eq!(std::fs::read_to_string(ws.join("a.md")).unwrap(), "远端版");
+        // 本地版被另存为冲突副本 + 进了版本历史
+        let copies: Vec<_> = std::fs::read_dir(ws)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("冲突副本"))
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(copies[0].path()).unwrap(),
+            "本地版"
+        );
+        assert_eq!(
+            crate::file_versions::list_file_versions(ws, "a.md")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn three_way_apply_overwrites_when_local_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::write(ws.join("a.md"), "base").unwrap();
+        let mut m = SyncFolderManifest::default();
+        m.files.insert(
+            "a.md".into(),
+            SyncFileManifestEntry {
+                sha256: crate::file_versions::sha256_hex(b"base"),
+                size: 4,
+                updated_at: 0,
+            },
+        );
+        let out = apply_pulled_file(ws, "a.md", b"remote-new", Some(&m), 10).unwrap();
+        assert!(matches!(out, ApplyOutcome::Written));
+        assert_eq!(
+            std::fs::read_to_string(ws.join("a.md")).unwrap(),
+            "remote-new"
+        );
+        // 覆盖前留了一份版本快照
+        assert_eq!(
+            crate::file_versions::list_file_versions(ws, "a.md")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
