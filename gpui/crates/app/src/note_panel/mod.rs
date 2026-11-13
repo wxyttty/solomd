@@ -75,6 +75,10 @@ pub struct NotePanel {
     on_close_palette: Option<Box<dyn Fn(&mut gpui::App)>>,
     /// ⌘F 查找条：打开时输入框 + 匹配导航（zorite set_search 高亮）。
     find_open: bool,
+    /// 版本历史面板：开关 + 当前列表 + 正在看 diff 的版本（id, unified）。
+    history_open: bool,
+    history_entries: Vec<solomd_core::file_versions::SyncVersionEntry>,
+    history_diff: Option<(String, String)>,
     /// 查找输入框（首次打开时创建；订阅只挂一次，随实体生命周期）。
     find_input: Option<gpui::Entity<gpui_component::input::InputState>>,
     /// find_input 的 Change 订阅（重复 toggle 不重复挂）。
@@ -336,6 +340,9 @@ impl NotePanel {
             on_saved: None,
             on_close_palette: None,
             find_open: false,
+            history_open: false,
+            history_entries: Vec::new(),
+            history_diff: None,
             find_input: None,
             _find_sub: None,
             find_matches: Vec::new(),
@@ -682,6 +689,14 @@ impl NotePanel {
             return;
         }
         let text = self.state.read(cx).text().to_string();
+        // 写盘前把磁盘上的上一版存进版本历史（上游 webdav_sync 的
+        // .solomd-sync/versions）。失败不影响保存——历史是附加价值。
+        let _ = solomd_core::file_versions::save_file_snapshot(
+            &self.vault.root,
+            &self.path.to_string_lossy(),
+            "保存前",
+            solomd_core::file_versions::DEFAULT_MAX_VERSIONS,
+        );
         match self.vault.write_note(&self.path, &text) {
             Ok(()) => {
                 self.dirty = false;
@@ -695,6 +710,58 @@ impl NotePanel {
                 cx.notify();
             }
             Err(e) => eprintln!("[save] {}: {e}", self.path.display()),
+        }
+    }
+
+    /// 开关版本历史面板；打开时从磁盘读当前文件的快照列表。
+    fn toggle_history(&mut self, cx: &mut Context<Self>) {
+        self.history_open = !self.history_open;
+        self.history_diff = None;
+        if self.history_open {
+            self.history_entries = solomd_core::file_versions::list_file_versions(
+                &self.vault.root,
+                &self.path.to_string_lossy(),
+            )
+            .unwrap_or_default();
+        }
+        cx.notify();
+    }
+
+    /// 看某个版本与当前内容的 diff。
+    fn history_show_diff(&mut self, version_id: String, cx: &mut Context<Self>) {
+        match solomd_core::file_versions::get_file_version_diff(
+            &self.vault.root,
+            &self.path.to_string_lossy(),
+            &version_id,
+        ) {
+            Ok(d) => self.history_diff = Some((version_id, d.unified)),
+            Err(e) => eprintln!("[history] diff: {e}"),
+        }
+        cx.notify();
+    }
+
+    /// 回滚到某个版本：写回磁盘 + 更新编辑器 + 标脏（不自动保存）。
+    fn history_restore(&mut self, version_id: String, cx: &mut Context<Self>) {
+        match solomd_core::file_versions::restore_file_version(
+            &self.vault.root,
+            &self.path.to_string_lossy(),
+            &version_id,
+            solomd_core::file_versions::DEFAULT_MAX_VERSIONS,
+        ) {
+            Ok(text) => {
+                self.state.update(cx, |ed, cx| {
+                    ed.set_text(&text, cx);
+                });
+                self.dirty = false; // 已经是磁盘内容
+                self.history_diff = None;
+                self.history_entries = solomd_core::file_versions::list_file_versions(
+                    &self.vault.root,
+                    &self.path.to_string_lossy(),
+                )
+                .unwrap_or_default();
+                cx.notify();
+            }
+            Err(e) => eprintln!("[history] restore: {e}"),
         }
     }
 
@@ -1013,6 +1080,15 @@ impl Render for NotePanel {
                                     })),
                             )
                             .child(
+                                Button::new("history-toggle")
+                                    .label(if self.history_open { "历史 ✓" } else { "历史" })
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_history(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("autogit")
                                     .label(if self.auto_git { "AutoGit ✓" } else { "AutoGit" })
                                     .xsmall()
@@ -1112,6 +1188,93 @@ impl Render for NotePanel {
                             row = row.child(line);
                         }
                         row
+                    }))
+                    // 版本历史面板：列表 + 选中版本的 unified diff + 回滚。
+                    .children(self.history_open.then(|| {
+                        let entries = self.history_entries.clone();
+                        let diff = self.history_diff.clone();
+                        let mut block = v_flex()
+                            .id("history-panel")
+                            .px_3()
+                            .py_2()
+                            .gap_1()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("版本历史（{} 条，保存时自动记录）", entries.len())),
+                                    ),
+                            );
+                        if entries.is_empty() {
+                            block = block.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("还没有历史版本。⌘S 保存时会先记一份上一版内容。"),
+                            );
+                        }
+                        for (ix, e) in entries.iter().take(30).enumerate() {
+                            let id = e.id.clone();
+                            let label = format!(
+                                "{}  {}  {:.0} KB  {}",
+                                solomd_core::file_versions::format_timestamp(e.created_at),
+                                e.label,
+                                e.size as f64 / 1024.0,
+                                e.device
+                            );
+                            let id2 = id.clone();
+                            let id3 = id.clone();
+                            block = block.child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .child(label),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("hist-diff-{ix}")))
+                                            .label("diff")
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.history_show_diff(id2.clone(), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("hist-restore-{ix}")))
+                                            .label("回滚")
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.history_restore(id3.clone(), cx);
+                                            })),
+                                    ),
+                            );
+                        }
+                        if let Some((_, unified)) = diff {
+                            block = block.child(
+                                div()
+                                    .id("history-diff")
+                                    .max_h(px(240.))
+                                    .overflow_y_scroll()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(cx.theme().muted)
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .child(unified),
+                            );
+                        }
+                        block
                     }))
                     // 查找/替换条（⌘F）：查找输入 + 匹配计数 + ▲/▼ + 替换行。
                     .children(self.find_open.then(|| {

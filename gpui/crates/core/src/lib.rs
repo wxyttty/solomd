@@ -23,6 +23,8 @@ pub mod convert;
 // pub mod dev_bridge;
 mod file_ops;
 pub use file_ops::*;
+/// 文件版本快照（上游 webdav_sync.rs 的版本历史子系统）。
+pub mod file_versions;
 pub mod github_sync;
 pub mod integrations;
 pub mod watcher;
