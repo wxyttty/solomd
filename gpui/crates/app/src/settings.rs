@@ -50,6 +50,16 @@ pub struct Settings {
     /// 保存前确认原文件已不存在（上游 #9 confirmSaveMissingFile，默认关）。
     #[serde(default)]
     pub confirm_save_missing_file: bool,
+    /// ⌘S 保存前自动记一版历史快照（`.solomd-sync/versions`，默认开）。
+    #[serde(default = "default_true")]
+    pub version_history_enabled: bool,
+    /// 每个文件保留的版本数上限。
+    #[serde(default = "default_version_history_max")]
+    pub version_history_max: usize,
+}
+
+fn default_version_history_max() -> usize {
+    30
 }
 
 fn default_true() -> bool {
@@ -88,6 +98,8 @@ impl Default for Settings {
             lt_language: default_lt_language(),
             lt_level: default_lt_level(),
             confirm_save_missing_file: false,
+            version_history_enabled: true,
+            version_history_max: default_version_history_max(),
         }
     }
 }

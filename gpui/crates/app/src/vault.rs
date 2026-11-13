@@ -69,6 +69,8 @@ pub struct Entry {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    /// 可当笔记打开（md/markdown/txt）。其它文件（图片/PDF/canvas）交给系统应用。
+    pub is_note: bool,
 }
 
 impl Vault {
@@ -114,19 +116,18 @@ impl Vault {
                     return None;
                 }
                 let is_dir = path.is_dir();
+                // 不再只显示 .md：Obsidian 库里还有图片/PDF/canvas，看不到就没法
+                // 在树里定位。扩展名过滤由工具栏的"类型过滤"负责（默认不过滤）。
                 let is_note = matches!(
                     path.extension().and_then(|x| x.to_str()),
-                    Some("md") | Some("markdown")
+                    Some("md") | Some("markdown") | Some("txt")
                 );
-                if is_dir || is_note {
-                    Some(Entry {
-                        path,
-                        name,
-                        is_dir,
-                    })
-                } else {
-                    None
-                }
+                Some(Entry {
+                    path,
+                    name,
+                    is_dir,
+                    is_note,
+                })
             })
             .collect();
         entries.sort_by_key(|e| (!e.is_dir, e.name.to_lowercase()));

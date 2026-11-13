@@ -26,6 +26,11 @@ use gpui_component::{h_flex, Sizable as _, WindowExt as _};
 
 use crate::vault::{Entry, Vault};
 
+/// 树一次最多渲染的行数 / 展开深度。超过就截断，并在末尾显示提示
+/// （之前是 500 行 / 4 层且静默截断，Obsidian 那种大库会莫名其妙少文件）。
+const MAX_ROWS: usize = 3000;
+const MAX_DEPTH: usize = 12;
+
 pub enum TreeEvent {
     OpenNote(PathBuf),
     /// 文件/目录已在磁盘上移动（链接重写由 core 完成）→ Workspace 重指向标签。
@@ -271,7 +276,7 @@ impl FileTreePanel {
         rows: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
-        if depth > 4 || rows.len() > 500 {
+        if depth > MAX_DEPTH || rows.len() >= MAX_ROWS {
             return;
         }
         let Ok(entries) = self.vault.list_dir_ex(rel, self.show_hidden) else {
@@ -284,6 +289,7 @@ impl FileTreePanel {
             path,
             name,
             is_dir,
+            is_note,
         } in entries
         {
             if !is_dir && !self.ext_pass(cx, &name) {
@@ -303,6 +309,7 @@ impl FileTreePanel {
                 path.to_string_lossy().replace(['/', '\\', '.'], "-")
             ));
             let open_path = path.clone();
+            let open_is_note = is_note;
             let menu_path = path.clone();
             let menu_path2 = path.clone();
             let menu_path3 = path.clone();
@@ -327,8 +334,12 @@ impl FileTreePanel {
                     this.selected = Some(open_path.clone());
                     if open_path.is_dir() {
                         this.toggle(open_path.clone());
-                    } else {
+                    } else if open_is_note {
                         cx.emit(TreeEvent::OpenNote(open_path.clone()));
+                    } else {
+                        // 附件（图片/PDF/canvas…）：交给系统默认应用，不进编辑器
+                        // （二进制内容塞进 Markdown 编辑器没有意义）。
+                        cx.open_with_system(&open_path);
                     }
                 }))
                 .child(glyph.to_string())
@@ -503,6 +514,7 @@ impl Render for FileTreePanel {
         let theme = cx.theme().clone();
         let mut rows = Vec::new();
         self.walk(Path::new(""), 0, &mut rows, cx);
+        let truncated = rows.len() >= MAX_ROWS;
 
         // 工具行：隐藏开关 + 类型过滤 + 新建入口。
         let toolbar = h_flex()
@@ -612,6 +624,16 @@ impl Render for FileTreePanel {
             .children(error_row)
             .children(edit_row)
             .children(rows)
+            .children((truncated).then(|| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "已显示 {MAX_ROWS} 行上限，其余未展开；用「类型过滤」缩小范围或先收起部分目录"
+                    ))
+            }))
     }
 }
 

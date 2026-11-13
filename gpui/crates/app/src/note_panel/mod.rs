@@ -53,6 +53,10 @@ pub struct NotePanel {
     save_missing_confirmed: bool,
     /// Settings.confirm_save_missing_file 快照（构造时读一次）。
     confirm_save_missing: bool,
+    /// 保存前自动记版本历史（Settings.version_history_enabled）。
+    version_history_enabled: bool,
+    /// 每个文件保留版本数（Settings.version_history_max）。
+    version_history_max: usize,
     /// 打字机模式：光标行垂直居中（Settings.typewriter 持久化）。
     typewriter: bool,
     /// AutoGit：⌘S 保存后自动提交（Settings.auto_git 持久化；提交在
@@ -119,6 +123,8 @@ impl NotePanel {
         let settings = crate::settings::Settings::load(&vault.root);
         let auto_git = settings.auto_git;
         let confirm_save_missing = settings.confirm_save_missing_file;
+        let version_history_enabled = settings.version_history_enabled;
+        let version_history_max = settings.version_history_max;
         let title_from_line = settings.tab_title_from_first_line;
         // 标题：开关开且首行能推出标题时用它，否则回退文件名。
         let title = if title_from_line {
@@ -330,6 +336,8 @@ impl NotePanel {
             lt_debounce: 0,
             save_missing_confirmed: false,
             confirm_save_missing,
+            version_history_enabled,
+            version_history_max,
             typewriter,
             auto_git,
             scroll,
@@ -691,12 +699,14 @@ impl NotePanel {
         let text = self.state.read(cx).text().to_string();
         // 写盘前把磁盘上的上一版存进版本历史（上游 webdav_sync 的
         // .solomd-sync/versions）。失败不影响保存——历史是附加价值。
-        let _ = solomd_core::file_versions::save_file_snapshot(
-            &self.vault.root,
-            &self.path.to_string_lossy(),
-            "保存前",
-            solomd_core::file_versions::DEFAULT_MAX_VERSIONS,
-        );
+        if self.version_history_enabled {
+            let _ = solomd_core::file_versions::save_file_snapshot(
+                &self.vault.root,
+                &self.path.to_string_lossy(),
+                "保存前",
+                self.version_history_max,
+            );
+        }
         match self.vault.write_note(&self.path, &text) {
             Ok(()) => {
                 self.dirty = false;
@@ -746,7 +756,7 @@ impl NotePanel {
             &self.vault.root,
             &self.path.to_string_lossy(),
             &version_id,
-            solomd_core::file_versions::DEFAULT_MAX_VERSIONS,
+            self.version_history_max,
         ) {
             Ok(text) => {
                 self.state.update(cx, |ed, cx| {
@@ -1207,7 +1217,24 @@ impl Render for NotePanel {
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(format!("版本历史（{} 条，保存时自动记录）", entries.len())),
+                                            .child(format!("版本历史（{} 条）", entries.len())),
+                            )
+                            .child(
+                                Button::new("history-auto")
+                                    .label(if self.version_history_enabled {
+                                        "保存时自动记录 ✓"
+                                    } else {
+                                        "保存时自动记录"
+                                    })
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.version_history_enabled = !this.version_history_enabled;
+                                        let mut s = crate::settings::Settings::load(&this.vault.root);
+                                        s.version_history_enabled = this.version_history_enabled;
+                                        s.save(&this.vault.root);
+                                        cx.notify();
+                                    })),
                                     ),
                             );
                         if entries.is_empty() {
