@@ -13,7 +13,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Export**: standalone themed HTML from the menu; PDF through `pandoc` + `typst`, with Chinese text intact.
 - **Multiple windows**: File → New Window starts an independent process, useful for two notes side by side.
 - **Find and jump**: `⌘F` find and replace (case toggle, previous/next, replace all); `⌘P` filters recent files; `⌘⇧1` opens the outline and recents.
-- **File safety**: checks disk mtime every 2 seconds. A clean document reloads when another tool changes it; unsaved edits get a notice and pause autosave.
+- **File safety**: checks disk mtime every 2 seconds. A clean document reloads when another tool changes it; unsaved edits get a notice and pause autosave. Saving checks the disk version first and refuses to overwrite a conflicting file; File → Reload discards local edits after confirmation.
 - **CJK detail**: Edit → Fix CJK emphasis rewrites `**（重点）**`, which CommonMark refuses, to `（**重点**）`.
 - **Status bar**: cursor line/column, words, characters, lines, and reading time.
 - **AI writing**: select text to get an AI menu. Continue uses the text before the cursor as context. Streamed results can replace, insert, copy, retry, or stop. Only OpenAI-compatible endpoints are supported; API keys live in the system keychain.
