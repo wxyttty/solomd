@@ -47,6 +47,7 @@ impl Eol {
 pub struct Stats {
     pub words: usize,
     pub chars: usize,
+    pub lines: usize,
     pub minutes: usize,
 }
 
@@ -234,9 +235,11 @@ impl Document {
         let chars = text.chars().filter(|c| !c.is_whitespace()).count();
         let words = count_words(&text);
         let minutes = words.div_ceil(300).max(if words == 0 { 0 } else { 1 });
+        let lines = text.matches('\n').count() + 1;
         Stats {
             words,
             chars,
+            lines,
             minutes,
         }
     }
@@ -289,6 +292,24 @@ impl Document {
             .map_err(|e| format!("插入图片失败：{e}"))?;
         if !self.session.run(&command) {
             return Err("当前光标位置不能插入图片".into());
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// 纯文本替换 `from..to`；查找替换用，避免把替换词当 Markdown 解析。
+    pub fn replace_plain(&mut self, from: usize, to: usize, text: &str) -> Result<(), String> {
+        let state = self.session.state();
+        let max = state.doc().content().size();
+        let from = from.min(max);
+        let to = to.min(max).max(from);
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), from, Some(to)));
+        self.session
+            .dispatch(tr)
+            .map_err(|e| format!("定位替换范围失败：{e}"))?;
+        if !self.session.paste_text(text) {
+            return Err("替换失败".into());
         }
         self.dirty = true;
         Ok(())

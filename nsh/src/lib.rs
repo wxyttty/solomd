@@ -6,6 +6,7 @@
 mod ai;
 mod document;
 mod export;
+mod find;
 mod highlight;
 mod mermaid;
 mod settings;
@@ -87,6 +88,8 @@ pub fn App() -> impl IntoElement {
 
     let doc = Rc::new(RefCell::new(initial_doc));
     let doc_path = signal(doc.borrow().path.clone());
+    let last_path = signal(doc.borrow().path.clone());
+    let last_mtime = signal(doc.borrow().path.as_deref().and_then(modified_at));
     let dirty = signal(doc.borrow().dirty);
     let outline = signal(doc.borrow().outline());
     let stats = signal(doc.borrow().word_stats());
@@ -107,6 +110,12 @@ pub fn App() -> impl IntoElement {
         empty: true,
         ..SelectionInfo::default()
     });
+    let find_open = signal(false);
+    let find_query = signal(String::new());
+    let find_replace = signal(String::new());
+    let find_case = signal(false);
+    let find_matches = signal(Vec::<(usize, usize)>::new());
+    let find_active = signal(0usize);
     let ai_open = signal(false);
     let ai_settings_open = signal(false);
     let ai_state = signal(AiState::Idle);
@@ -688,6 +697,114 @@ pub fn App() -> impl IntoElement {
         });
     }
 
+    let recompute_find: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            let query = find_query.get_untracked();
+            let matches = if query.is_empty() {
+                Vec::new()
+            } else {
+                crate::find::matches(
+                    &doc.borrow().session.state(),
+                    &query,
+                    find_case.get_untracked(),
+                )
+            };
+            let len = matches.len();
+            find_matches.set(matches);
+            if find_active.get_untracked() >= len {
+                find_active.set(0);
+            }
+        }
+    });
+
+    let goto_find: Rc<dyn Fn(i64)> = Rc::new({
+        let doc = doc.clone();
+        move |delta: i64| {
+            let matches = find_matches.get_untracked();
+            if matches.is_empty() {
+                return;
+            }
+            let len = matches.len() as i64;
+            let current = find_active.get_untracked() as i64;
+            let next = ((current + delta) % len + len) % len;
+            find_active.set(next as usize);
+            let (from, to) = matches[next as usize];
+            let state = doc.borrow().session.state();
+            let mut tr = state.tr();
+            tr.set_selection(nsh_base::rich_editor::state::TextSelection::create(
+                state.doc(),
+                from,
+                Some(to),
+            ));
+            tr.scroll_into_view();
+            let _ = doc.borrow().session.dispatch(tr);
+        }
+    });
+
+    let replace_current: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let recompute = recompute_find.clone();
+        let goto = goto_find.clone();
+        move || {
+            let matches = find_matches.get_untracked();
+            let index = find_active.get_untracked();
+            let Some(&(from, to)) = matches.get(index) else {
+                return;
+            };
+            let text = find_replace.get_untracked();
+            match doc.borrow_mut().replace_plain(from, to, &text) {
+                Ok(()) => {
+                    recompute();
+                    goto(0);
+                }
+                Err(error) => message.set(Some(error)),
+            }
+        }
+    });
+
+    let replace_all: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let recompute = recompute_find.clone();
+        move || {
+            let matches = find_matches.get_untracked();
+            let text = find_replace.get_untracked();
+            for &(from, to) in matches.iter().rev() {
+                if let Err(error) = doc.borrow_mut().replace_plain(from, to, &text) {
+                    message.set(Some(error));
+                    break;
+                }
+            }
+            recompute();
+        }
+    });
+
+    let open_find: Rc<dyn Fn()> = Rc::new({
+        let recompute = recompute_find.clone();
+        let goto = goto_find.clone();
+        move || {
+            find_open.set(true);
+            recompute();
+            if !find_matches.get_untracked().is_empty() {
+                goto(0);
+            }
+        }
+    });
+
+    let toggle_find_case: Rc<dyn Fn()> = Rc::new({
+        let recompute = recompute_find.clone();
+        let goto = goto_find.clone();
+        move || {
+            let next = !find_case.get_untracked();
+            find_case.set(next);
+            find_active.set(0);
+            recompute();
+            goto(0);
+        }
+    });
+
+    let close_find: Rc<dyn Fn()> = Rc::new(move || find_open.set(false));
+
     // 文件菜单与快捷键。
     {
         let open_dialog = open_dialog.clone();
@@ -706,6 +823,8 @@ pub fn App() -> impl IntoElement {
         let set_width = set_width.clone();
         let toggle_focus = toggle_focus.clone();
         let toggle_typewriter = toggle_typewriter.clone();
+        let open_find = open_find.clone();
+        let goto_find = goto_find.clone();
         set_application_menu(Some(vec![
             MenuItem::submenu(
                 "文件",
@@ -749,6 +868,17 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("全选")
                         .shortcut("mod+a")
                         .on_select(move || select_all()),
+                    MenuItem::separator(),
+                    MenuItem::new("查找与替换")
+                        .shortcut("mod+f")
+                        .on_select(move || open_find()),
+                    MenuItem::new("查找下一个").shortcut("mod+g").on_select({
+                        let goto = goto_find.clone();
+                        move || goto(1)
+                    }),
+                    MenuItem::new("查找上一个")
+                        .shortcut("mod+shift+g")
+                        .on_select(move || goto_find(-1)),
                 ],
             ),
             MenuItem::submenu(
@@ -829,6 +959,19 @@ pub fn App() -> impl IntoElement {
         move |_| toggle_source()
     });
 
+    on_key("mod+f", {
+        let open_find = open_find.clone();
+        move |_| open_find()
+    });
+    on_key("mod+g", {
+        let goto_find = goto_find.clone();
+        move |_| goto_find(1)
+    });
+    on_key("mod+shift+g", {
+        let goto_find = goto_find.clone();
+        move |_| goto_find(-1)
+    });
+
     // Finder / Open With / 双击 md：应用已启动时继续接收系统投递的文件。
     {
         let open_doc = open_doc.clone();
@@ -842,14 +985,63 @@ pub fn App() -> impl IntoElement {
         });
     }
 
+    // 外部工具修改文件：2 秒轮询 mtime；内容与编辑器一致时视为自己的保存。
+    {
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        set_interval(Duration::from_secs(2), move || {
+            let Some(path) = doc_path.get_untracked() else {
+                return;
+            };
+            if last_path.get_untracked().as_ref() != Some(&path) {
+                last_path.set(Some(path.clone()));
+                last_mtime.set(modified_at(&path));
+                return;
+            }
+            let current = modified_at(&path);
+            if current == last_mtime.get_untracked() {
+                return;
+            }
+            last_mtime.set(current);
+            let Ok(disk) = fs::read_to_string(&path) else {
+                if !path.exists() {
+                    message.set(Some("文件已被删除".into()));
+                }
+                return;
+            };
+            let mine = doc.borrow().current_markdown().unwrap_or_default();
+            if normalize_for_compare(&disk) == normalize_for_compare(&mine) {
+                return;
+            }
+            if dirty.get_untracked() {
+                message.set(Some(
+                    "文件已在磁盘更新；当前有未保存修改，保存会覆盖外部内容".into(),
+                ));
+                return;
+            }
+            let result = doc.borrow_mut().open_path(&path);
+            match result {
+                Ok(()) => {
+                    refresh();
+                    message.set(Some("文件已在磁盘更新，已重新载入".into()));
+                }
+                Err(error) => message.set(Some(error)),
+            }
+        });
+    }
+
     let on_change: Rc<dyn Fn(&RichEditorChange)> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
+        let recompute_find = recompute_find.clone();
         move |_: &RichEditorChange| {
             doc.borrow_mut().dirty = true;
             dirty.set(true);
             revision.update(|r| *r += 1);
             refresh();
+            if find_open.get_untracked() {
+                recompute_find();
+            }
             let seq = revision.get_untracked();
             let doc = doc.clone();
             set_timeout(Duration::from_millis(800), move || {
@@ -894,6 +1086,28 @@ pub fn App() -> impl IntoElement {
         .size_full()
         .relative()
         .flex_col()
+        .on_file_drop({
+            let open_doc = open_doc.clone();
+            move |event: &FileDropEvent| {
+                for uri in &event.uris {
+                    let Some(path) = file_uri_to_path(uri) else {
+                        continue;
+                    };
+                    let is_markdown =
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "md" | "markdown" | "mdown" | "mkd"
+                                )
+                            });
+                    if is_markdown {
+                        open_doc(path);
+                    }
+                }
+            }
+        })
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
         .child(
@@ -931,6 +1145,10 @@ pub fn App() -> impl IntoElement {
                     let save = save.clone();
                     move || save()
                 }))
+                .child(bar_button("查找", {
+                    let open_find = open_find.clone();
+                    move || open_find()
+                }))
                 .child(bar_button("AI", {
                     let open_ai = open_ai.clone();
                     move || open_ai()
@@ -963,59 +1181,93 @@ pub fn App() -> impl IntoElement {
                     ))
                 })
                 .child(
-                    view().flex_1().h_full().overflow_hidden().child(
-                        scroll()
-                            .size_full()
-                            .element_ref(&editor_scroll)
-                            .on_scroll(move |event: &ScrollEvent| {
-                                scroll_offset.set(event.offset.y.0);
-                                scroll_viewport.set(event.size.height.0);
-                            })
-                            .child(
-                                view().w_full().items_center().child(
-                                    view()
-                                        .w_full()
-                                        .max_w(move || px(width.get()))
-                                        .child(dynamic({
-                                            let session = doc.borrow().session.clone();
-                                            let on_change = on_change.clone();
-                                            let on_source_change = on_source_change.clone();
-                                            let open_ai = open_ai.clone();
-                                            let doc_for_selection = doc.clone();
-                                            let scroll_for_selection = editor_scroll;
-                                            let refresh_for_drop = refresh.clone();
-                                            let message_for_drop = message;
-                                            move || {
-                                                let focus = focus_mode.get();
-                                                if source_mode.get() {
-                                                    let cb = on_source_change.clone();
-                                                    editor()
-                                                        .value(move || Some(source_text.get()))
-                                                        .language("markdown")
-                                                        .line_numbers(false)
-                                                        .soft_wrap(true)
-                                                        .font_size(px(15.0))
-                                                        .line_height(px(24.0))
-                                                        .h(px(680.0))
-                                                        .test_id("source-editor")
-                                                        .auto_focus(true)
-                                                        .classes(source_editor_classes())
-                                                        .on_change(move |value: &SharedString| {
-                                                            cb(value)
-                                                        })
-                                                        .into_element()
-                                                } else {
-                                                    let cb = on_change.clone();
-                                                    let open = open_ai.clone();
-                                                    let doc_for_selection =
-                                                        doc_for_selection.clone();
-                                                    let drop_doc = doc_for_selection.clone();
-                                                    let drop_refresh = refresh_for_drop.clone();
-                                                    let drop_message = message_for_drop;
-                                                    let paste_doc = doc_for_selection.clone();
-                                                    let paste_refresh = refresh_for_drop.clone();
-                                                    let paste_message = message_for_drop;
-                                                    rich_editor()
+                    view()
+                        .flex_1()
+                        .h_full()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(dynamic({
+                            let recompute = recompute_find.clone();
+                            let goto = goto_find.clone();
+                            let replace_current = replace_current.clone();
+                            let replace_all = replace_all.clone();
+                            let toggle_case = toggle_find_case.clone();
+                            let close = close_find.clone();
+                            move || {
+                                if find_open.get() {
+                                    find_bar(
+                                        find_query,
+                                        find_replace,
+                                        find_case,
+                                        find_matches,
+                                        find_active,
+                                        recompute.clone(),
+                                        goto.clone(),
+                                        replace_current.clone(),
+                                        replace_all.clone(),
+                                        toggle_case.clone(),
+                                        close.clone(),
+                                    )
+                                    .into_element()
+                                } else {
+                                    view().into_element()
+                                }
+                            }
+                        }))
+                        .child(
+                            scroll()
+                                .size_full()
+                                .element_ref(&editor_scroll)
+                                .on_scroll(move |event: &ScrollEvent| {
+                                    scroll_offset.set(event.offset.y.0);
+                                    scroll_viewport.set(event.size.height.0);
+                                })
+                                .child(
+                                    view().w_full().items_center().child(
+                                        view().w_full().max_w(move || px(width.get())).child(
+                                            dynamic({
+                                                let session = doc.borrow().session.clone();
+                                                let on_change = on_change.clone();
+                                                let on_source_change = on_source_change.clone();
+                                                let open_ai = open_ai.clone();
+                                                let doc_for_selection = doc.clone();
+                                                let scroll_for_selection = editor_scroll;
+                                                let refresh_for_drop = refresh.clone();
+                                                let message_for_drop = message;
+                                                move || {
+                                                    let focus = focus_mode.get();
+                                                    if source_mode.get() {
+                                                        let cb = on_source_change.clone();
+                                                        editor()
+                                                            .value(move || Some(source_text.get()))
+                                                            .language("markdown")
+                                                            .line_numbers(false)
+                                                            .soft_wrap(true)
+                                                            .font_size(px(15.0))
+                                                            .line_height(px(24.0))
+                                                            .h(px(680.0))
+                                                            .test_id("source-editor")
+                                                            .auto_focus(true)
+                                                            .classes(source_editor_classes())
+                                                            .on_change(
+                                                                move |value: &SharedString| {
+                                                                    cb(value)
+                                                                },
+                                                            )
+                                                            .into_element()
+                                                    } else {
+                                                        let cb = on_change.clone();
+                                                        let open = open_ai.clone();
+                                                        let doc_for_selection =
+                                                            doc_for_selection.clone();
+                                                        let drop_doc = doc_for_selection.clone();
+                                                        let drop_refresh = refresh_for_drop.clone();
+                                                        let drop_message = message_for_drop;
+                                                        let paste_doc = doc_for_selection.clone();
+                                                        let paste_refresh =
+                                                            refresh_for_drop.clone();
+                                                        let paste_message = message_for_drop;
+                                                        rich_editor()
                                                         .editor(session.clone())
                                                         .w_full()
                                                         .test_id("editor")
@@ -1192,12 +1444,13 @@ pub fn App() -> impl IntoElement {
                                                                 .into_element()
                                                         }))
                                                         .into_element()
+                                                    }
                                                 }
-                                            }
-                                        })),
+                                            }),
+                                        ),
+                                    ),
                                 ),
-                            ),
-                    ),
+                        ),
                 ),
         )
         .child(
@@ -1613,6 +1866,111 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn modified_at(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+fn normalize_for_compare(text: &str) -> String {
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_bar(
+    query: Signal<String>,
+    replacement: Signal<String>,
+    case: Signal<bool>,
+    matches: Signal<Vec<(usize, usize)>>,
+    active: Signal<usize>,
+    recompute: Rc<dyn Fn()>,
+    goto: Rc<dyn Fn(i64)>,
+    replace_current: Rc<dyn Fn()>,
+    replace_all: Rc<dyn Fn()>,
+    toggle_case: Rc<dyn Fn()>,
+    close: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let field = |value: Signal<String>, placeholder: &'static str| {
+        let recompute = recompute.clone();
+        let goto = goto.clone();
+        input()
+            .value(move || value.get())
+            .placeholder(placeholder)
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .test_id(placeholder)
+            .border(px(1.0))
+            .border_color(move || theme().input)
+            .bg(move || theme().background)
+            .on_change(move |text: &str| {
+                value.set(text.to_string());
+                recompute();
+                goto(0);
+            })
+    };
+    let count = move || {
+        let total = matches.get().len();
+        if total == 0 {
+            "无匹配".to_string()
+        } else {
+            format!("{} / {}", active.get().min(total - 1) + 1, total)
+        }
+    };
+    view()
+        .w_full()
+        .px(px(14.0))
+        .py(px(6.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .border_b(px(1.0))
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .child(view().w(px(200.0)).child(field(query, "查找")))
+        .child(view().w(px(160.0)).child(field(replacement, "替换为")))
+        .child(
+            text(count)
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(bar_button("区分大小写", {
+            let toggle_case = toggle_case.clone();
+            move || toggle_case()
+        }))
+        .child(bar_button("上一个", {
+            let goto = goto.clone();
+            move || goto(-1)
+        }))
+        .child(bar_button("下一个", {
+            let goto = goto.clone();
+            move || goto(1)
+        }))
+        .child(bar_button("替换", {
+            let replace_current = replace_current.clone();
+            move || replace_current()
+        }))
+        .child(bar_button("全部替换", {
+            let replace_all = replace_all.clone();
+            move || replace_all()
+        }))
+        .child(bar_button("关闭", {
+            let close = close.clone();
+            move || close()
+        }))
+        .child(dynamic(move || {
+            if case.get() {
+                text("Aa")
+                    .text_size(px(11.0))
+                    .text_color(move || theme().primary)
+                    .into_element()
+            } else {
+                view().into_element()
+            }
+        }))
+}
+
 fn field_row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
     view()
         .flex_row()
@@ -1768,8 +2126,8 @@ fn status_text(stats: Stats) -> String {
         return String::new();
     }
     format!(
-        "{} 字 · {} 字符 · 约 {} 分钟",
-        stats.words, stats.chars, stats.minutes
+        "{} 字 · {} 字符 · {} 行 · 约 {} 分钟",
+        stats.words, stats.chars, stats.lines, stats.minutes
     )
 }
 

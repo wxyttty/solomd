@@ -20,5 +20,5 @@ fn typing_marks_document_dirty_and_counts_words() {
     app.wait_for("未命名").unwrap();
     app.type_text("editor", "你好 world").unwrap();
     app.wait_for("• 未命名").unwrap();
-    app.wait_for("3 字 · 7 字符 · 约 1 分钟").unwrap();
+    app.wait_for("3 字 · 7 字符 · 1 行 · 约 1 分钟").unwrap();
 }
