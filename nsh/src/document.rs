@@ -18,6 +18,20 @@ use nsh_base::rich_editor::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+fn disk_stamp(path: &Path) -> Option<DiskStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(DiskStamp {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Eol {
     Lf,
     Crlf,
@@ -68,6 +82,7 @@ pub struct Document {
     /// front matter 原文（含上下 `---`，不含结尾换行）。
     front_matter: String,
     eol: Eol,
+    disk_stamp: Option<DiskStamp>,
     schema: Schema,
     plugins: Vec<Plugin>,
     commands: Arc<CommandRegistry>,
@@ -95,6 +110,7 @@ impl Document {
             source_override: None,
             front_matter: String::new(),
             eol: Eol::Lf,
+            disk_stamp: None,
             schema,
             plugins,
             commands,
@@ -112,7 +128,9 @@ impl Document {
     pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
         let raw =
             fs::read_to_string(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
-        self.apply_text(Some(path.to_path_buf()), raw)
+        self.apply_text(Some(path.to_path_buf()), raw)?;
+        self.disk_stamp = disk_stamp(path);
+        Ok(())
     }
 
     /// 用一份新的 Markdown 文本替换当前文档；`path` 为 `None` 表示未命名文档。
@@ -128,6 +146,9 @@ impl Document {
         self.eol = eol;
         self.source_override = None;
         self.dirty = false;
+        if self.path.is_none() {
+            self.disk_stamp = None;
+        }
         Ok(())
     }
 
@@ -220,12 +241,28 @@ impl Document {
     }
 
     pub fn save_as(&mut self, path: &Path) -> Result<(), String> {
+        if self.path.as_deref() == Some(path) && self.disk_changed() {
+            return Err("文件已在磁盘修改；请另存为或重新载入".into());
+        }
         let text = self.current_markdown()?;
         atomic_write(path, text.as_bytes())
             .map_err(|e| format!("保存 {} 失败：{e}", path.display()))?;
         self.path = Some(path.to_path_buf());
+        self.disk_stamp = disk_stamp(path);
         self.dirty = false;
         Ok(())
+    }
+
+    /// 磁盘版本是否已不同于上次读取/保存的版本。
+    pub fn disk_changed(&self) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        match (self.disk_stamp, disk_stamp(path)) {
+            (Some(known), Some(current)) => known != current,
+            (Some(_), None) => true,
+            _ => false,
+        }
     }
 
     pub fn word_stats(&self) -> Stats {
@@ -655,6 +692,21 @@ mod tests {
         let saved = doc.current_markdown().unwrap();
         assert!(saved.contains("# 你好"));
         assert!(saved.contains("世界"));
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_an_external_change() {
+        let dir = std::env::temp_dir().join(format!("solomd-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        std::fs::write(&path, "# 原\n").unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        doc.replace_selection(1, 1, "本地").unwrap();
+        std::fs::write(&path, "# 外部修改\n").unwrap();
+        assert!(doc.disk_changed());
+        assert!(doc.save().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# 外部修改\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

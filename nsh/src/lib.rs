@@ -154,6 +154,20 @@ pub fn App() -> impl IntoElement {
         let settings = settings.clone();
         let refresh = refresh.clone();
         move |path: PathBuf| {
+            if doc.borrow().dirty {
+                if doc.borrow().path.is_none() {
+                    message.set(Some("未命名文档还有未保存内容，请先保存".into()));
+                    return;
+                }
+                let saved = doc.borrow_mut().save();
+                if let Err(error) = saved {
+                    if doc.borrow().disk_changed() {
+                        external_conflict.set(true);
+                    }
+                    message.set(Some(error));
+                    return;
+                }
+            }
             let result = doc.borrow_mut().open_path(&path);
             match result {
                 Ok(()) => {
@@ -161,6 +175,13 @@ pub fn App() -> impl IntoElement {
                     settings.borrow().save();
                     recent.set(settings.borrow().recent.clone());
                     external_conflict.set(false);
+                    source_mode.set(false);
+                    source_text.set(SharedString::default());
+                    find_open.set(false);
+                    find_matches.set(Vec::new());
+                    find_active.set(0);
+                    cursor_line.set(1);
+                    cursor_column.set(1);
                     message.set(None);
                     revision.update(|r| *r += 1);
                     refresh();
@@ -358,7 +379,12 @@ pub fn App() -> impl IntoElement {
                             message.set(None);
                             refresh();
                         }
-                        Err(e) => message.set(Some(e)),
+                        Err(e) => {
+                            if doc.borrow().disk_changed() {
+                                external_conflict.set(true);
+                            }
+                            message.set(Some(e));
+                        }
                     }
                 }
                 None => save_as_dialog(),
@@ -370,6 +396,10 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let refresh = refresh.clone();
         move || {
+            if doc.borrow().dirty {
+                message.set(Some("当前文档还有未保存内容，请先保存".into()));
+                return;
+            }
             let result = doc.borrow_mut().reset_text(None, String::new());
             match result {
                 Ok(()) => {
@@ -759,7 +789,12 @@ pub fn App() -> impl IntoElement {
                 let result = doc.borrow_mut().save();
                 match result {
                     Ok(_) => close_window.close(),
-                    Err(e) => message.set(Some(e)),
+                    Err(e) => {
+                        if doc.borrow().disk_changed() {
+                            external_conflict.set(true);
+                        }
+                        message.set(Some(e));
+                    }
                 }
                 return;
             }
@@ -824,7 +859,8 @@ pub fn App() -> impl IntoElement {
                 return;
             };
             let text = find_replace.get_untracked();
-            match doc.borrow_mut().replace_plain(from, to, &text) {
+            let result = doc.borrow_mut().replace_plain(from, to, &text);
+            match result {
                 Ok(()) => {
                     recompute();
                     goto(0);
@@ -1224,7 +1260,12 @@ pub fn App() -> impl IntoElement {
                 if doc.path.is_some() {
                     match doc.save() {
                         Ok(_) => dirty.set(false),
-                        Err(e) => message.set(Some(e)),
+                        Err(e) => {
+                            if doc.disk_changed() {
+                                external_conflict.set(true);
+                            }
+                            message.set(Some(e));
+                        }
                     }
                 }
             });
@@ -1247,7 +1288,12 @@ pub fn App() -> impl IntoElement {
                 if doc.path.is_some() {
                     match doc.save() {
                         Ok(_) => dirty.set(false),
-                        Err(e) => message.set(Some(e)),
+                        Err(e) => {
+                            if doc.disk_changed() {
+                                external_conflict.set(true);
+                            }
+                            message.set(Some(e));
+                        }
                     }
                 }
             });

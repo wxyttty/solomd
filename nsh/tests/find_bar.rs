@@ -26,3 +26,18 @@ fn replace_all_rewrites_every_match() {
     app.wait_for("dog and dog").unwrap();
     app.wait_for("无匹配").unwrap();
 }
+
+#[test]
+fn replace_one_rewrites_only_the_current_match() {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<solomd::App>())).unwrap();
+    app.wait_for("未命名").unwrap();
+    app.type_text("editor", "cat cat").unwrap();
+    app.press("查找").unwrap();
+    app.type_text("查找", "cat").unwrap();
+    app.wait_for("1 / 2").unwrap();
+    app.type_text("替换为", "dog").unwrap();
+    app.press("替换").unwrap();
+    app.wait_for("dog cat").unwrap();
+    app.wait_for("1 / 1").unwrap();
+    app.type_text("editor", "!").unwrap();
+}
