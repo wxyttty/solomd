@@ -14,7 +14,7 @@ use nsh_base::rich_editor::{
     formats::{DocFormat, MarkdownFormat},
     model::{Schema, Slice},
     state::{EditorState, EditorStateConfig, Plugin, TextSelection},
-    view::{EditorSession, NodeViews},
+    view::EditorSession,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,15 +74,23 @@ pub struct Document {
 
 impl Document {
     pub fn new() -> Self {
-        let manager = ExtensionManager::with_core(vec![kit::starter_kit(), kit::table_kit()])
-            .expect("starter kit");
+        let manager = ExtensionManager::with_core(vec![
+            kit::starter_kit(),
+            kit::table_kit(),
+            crate::mermaid::extension(),
+        ])
+        .expect("starter kit");
         let schema = manager.schema().clone();
-        let plugins = manager.plugins();
+        let mut plugins = manager.plugins();
+        plugins.push(crate::highlight::plugin());
         let commands = manager.commands().clone();
         let mut doc = Self {
             path: None,
             dirty: false,
-            session: EditorSession::new(empty_state(&schema, &plugins), NodeViews::new()),
+            session: EditorSession::new(
+                empty_state(&schema, &plugins),
+                crate::mermaid::node_views(),
+            ),
             source_override: None,
             front_matter: String::new(),
             eol: Eol::Lf,
@@ -163,9 +171,7 @@ impl Document {
     }
 
     fn build_state(&self, body: &str) -> Result<EditorState, String> {
-        let parsed = MarkdownFormat::default()
-            .parse(&self.schema, body)
-            .map_err(|e| format!("Markdown 解析失败：{e}"))?;
+        let parsed = crate::mermaid::from_markdown(&self.schema, body)?;
         let mut plugins = markdown(Default::default());
         plugins.extend(self.plugins.iter().cloned());
         EditorState::create(
@@ -182,7 +188,10 @@ impl Document {
             return Ok(source.clone());
         }
         let body = MarkdownFormat::default()
-            .serialize(self.session.state().doc())
+            .serialize(&crate::mermaid::to_markdown(
+                &self.schema,
+                self.session.state().doc(),
+            )?)
             .map_err(|e| format!("Markdown 序列化失败：{e}"))?;
         let body = match self.path.as_deref().and_then(Path::parent) {
             Some(dir) => relativize_image_paths(&body, dir),

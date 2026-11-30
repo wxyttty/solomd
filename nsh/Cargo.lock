@@ -4482,6 +4482,7 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "keyring",
+ "markdown",
  "mermaid-rs-renderer",
  "nsh-base",
  "nsh-core",
@@ -4491,6 +4492,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "syntect",
 ]
 
 [[package]]

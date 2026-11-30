@@ -23,6 +23,8 @@ dirs = "5"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 keyring = "3"
 mermaid-rs-renderer = "0.3.1"
+syntect = { version = "5", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy", "default-themes"] }
+markdown = "1"
 
 [profile.dev]
 debug = 1

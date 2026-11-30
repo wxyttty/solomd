@@ -5,6 +5,9 @@
 
 mod ai;
 mod document;
+mod export;
+mod highlight;
+mod mermaid;
 mod settings;
 
 use std::cell::RefCell;
@@ -91,6 +94,7 @@ pub fn App() -> impl IntoElement {
     let sidebar = signal(settings.borrow().show_sidebar);
     let focus_mode = signal(settings.borrow().focus_mode);
     let message = signal(initial_error);
+    let export_running = signal(false);
     let revision = signal(0u64);
     let width = signal(settings.borrow().reading_width);
     let source_mode = signal(false);
@@ -202,6 +206,119 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let export_html: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            if export_running.get() {
+                return;
+            }
+            let (markdown, stem) = {
+                let doc = doc.borrow();
+                let markdown = match doc.current_markdown() {
+                    Ok(markdown) => markdown,
+                    Err(error) => {
+                        message.set(Some(error));
+                        return;
+                    }
+                };
+                let stem = doc
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.file_stem())
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "未命名".into());
+                (markdown, stem)
+            };
+            let picked = pick_save_path(
+                SaveDialog::new()
+                    .file_name(format!("{stem}.html"))
+                    .filter(FileFilter::new("HTML", ["html"])),
+            );
+            let message = message;
+            spawn(async move {
+                let Ok(Some(path)) = picked.await else {
+                    return;
+                };
+                export_running.set(true);
+                message.set(Some("正在导出 HTML…".into()));
+                let dark = nsh_core::element::dark();
+                let target = path.clone();
+                let title = stem.clone();
+                let result = nsh_core::element::blocking(move || {
+                    crate::export::write_html(&target, &markdown, &title, dark)
+                })
+                .await
+                .map_err(|error| format!("导出任务失败：{error}"))
+                .and_then(|result| result);
+                export_running.set(false);
+                match result {
+                    Ok(()) => message.set(Some(format!("已导出 HTML：{}", path.display()))),
+                    Err(error) => message.set(Some(error)),
+                }
+            });
+        }
+    });
+
+    let export_pdf: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            if export_running.get() {
+                return;
+            }
+            let (markdown, source_path) = {
+                let doc = doc.borrow();
+                let markdown = match doc.current_markdown() {
+                    Ok(markdown) => markdown,
+                    Err(error) => {
+                        message.set(Some(error));
+                        return;
+                    }
+                };
+                (markdown, doc.path.clone())
+            };
+            let Some(source_path) = source_path else {
+                message.set(Some("先保存文档，再导出 PDF".into()));
+                return;
+            };
+            let stem = source_path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_else(|| "未命名".into());
+            let picked = pick_save_path(
+                SaveDialog::new()
+                    .file_name(format!("{stem}.pdf"))
+                    .filter(FileFilter::new("PDF", ["pdf"])),
+            );
+            let message = message;
+            spawn(async move {
+                let Ok(Some(path)) = picked.await else {
+                    return;
+                };
+                export_running.set(true);
+                message.set(Some("正在导出 PDF…".into()));
+                let target = path.clone();
+                let result = nsh_core::element::blocking(move || {
+                    let dir = source_path.parent().unwrap_or_else(|| Path::new("."));
+                    let temp = dir.join(format!(".solomd-export-{}.md", std::process::id()));
+                    if let Err(error) = std::fs::write(&temp, markdown) {
+                        return Err(format!("写入临时文件失败：{error}"));
+                    }
+                    let result = crate::export::export_pdf(&temp, &target);
+                    let _ = std::fs::remove_file(&temp);
+                    result
+                })
+                .await
+                .map_err(|error| format!("导出任务失败：{error}"))
+                .and_then(|result| result);
+                export_running.set(false);
+                match result {
+                    Ok(()) => message.set(Some(format!("已导出 PDF：{}", path.display()))),
+                    Err(error) => message.set(Some(error)),
+                }
+            });
+        }
+    });
+
     let save: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -236,6 +353,25 @@ pub fn App() -> impl IntoElement {
                     doc.borrow().session.focus();
                 }
                 Err(e) => message.set(Some(e)),
+            }
+        }
+    });
+
+    let new_window: Rc<dyn Fn(Option<PathBuf>)> = Rc::new({
+        move |path: Option<PathBuf>| {
+            let exe = match std::env::current_exe() {
+                Ok(exe) => exe,
+                Err(error) => {
+                    message.set(Some(format!("找不到应用路径：{error}")));
+                    return;
+                }
+            };
+            let mut command = std::process::Command::new(exe);
+            if let Some(path) = path {
+                command.arg(path);
+            }
+            if let Err(error) = command.spawn() {
+                message.set(Some(format!("打开新窗口失败：{error}")));
             }
         }
     });
@@ -543,7 +679,10 @@ pub fn App() -> impl IntoElement {
         let open_dialog = open_dialog.clone();
         let save = save.clone();
         let save_as_dialog = save_as_dialog.clone();
+        let export_html = export_html.clone();
+        let export_pdf = export_pdf.clone();
         let new_doc = new_doc.clone();
+        let new_window = new_window.clone();
         let toggle_sidebar = toggle_sidebar.clone();
         let toggle_source = toggle_source.clone();
         let undo = undo.clone();
@@ -559,6 +698,9 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("新建")
                         .shortcut("mod+n")
                         .on_select(move || new_doc()),
+                    MenuItem::new("新窗口")
+                        .shortcut("mod+shift+n")
+                        .on_select(move || new_window(None)),
                     MenuItem::new("打开…")
                         .shortcut("mod+o")
                         .on_select(move || open_dialog()),
@@ -569,6 +711,9 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("另存为…")
                         .shortcut("mod+shift+s")
                         .on_select(move || save_as_dialog()),
+                    MenuItem::separator(),
+                    MenuItem::new("导出 HTML…").on_select(move || export_html()),
+                    MenuItem::new("导出 PDF…").on_select(move || export_pdf()),
                     MenuItem::separator(),
                     MenuItem::role(MenuRole::Quit),
                 ],
