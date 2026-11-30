@@ -441,11 +441,61 @@ pub fn App() -> impl IntoElement {
                             message.set(None);
                             refresh();
                         }
-                        Err(e) => {
-                            if doc.borrow().disk_changed() {
-                                external_conflict.set(true);
+                        Err(error) => {
+                            if !doc.borrow().disk_changed() {
+                                message.set(Some(error));
+                                return;
                             }
-                            message.set(Some(e));
+                            external_conflict.set(true);
+                            message.set(Some(error));
+                            let doc = doc.clone();
+                            let save_as_dialog = save_as_dialog.clone();
+                            let refresh = refresh.clone();
+                            spawn(async move {
+                                let options = nsh_base::AlertDialogOptions {
+                                    title: Some("文件已在磁盘修改".into()),
+                                    description: Some(
+                                        "覆盖会丢失外部修改；另存为会保留两边内容。".into(),
+                                    ),
+                                    actions: vec![
+                                        nsh_base::AlertDialogAction {
+                                            label: "取消".into(),
+                                            role: nsh_base::AlertDialogRole::Cancel,
+                                            id: "cancel".into(),
+                                        },
+                                        nsh_base::AlertDialogAction {
+                                            label: "另存为…".into(),
+                                            role: nsh_base::AlertDialogRole::Default,
+                                            id: "save_as".into(),
+                                        },
+                                        nsh_base::AlertDialogAction {
+                                            label: "覆盖".into(),
+                                            role: nsh_base::AlertDialogRole::Destructive,
+                                            id: "overwrite".into(),
+                                        },
+                                    ],
+                                    ..nsh_base::AlertDialogOptions::default()
+                                };
+                                match nsh_base::AlertDialog::show(options).await {
+                                    Ok(result) => match result.action.as_deref() {
+                                        Some("save_as") => save_as_dialog(),
+                                        Some("overwrite") => {
+                                            match doc.borrow_mut().save_overwrite() {
+                                                Ok(_) => {
+                                                    external_conflict.set(false);
+                                                    message.set(None);
+                                                    refresh();
+                                                }
+                                                Err(error) => message.set(Some(error)),
+                                            }
+                                        }
+                                        _ => {}
+                                    },
+                                    Err(error) => {
+                                        message.set(Some(format!("打开冲突对话框失败：{error:?}")))
+                                    }
+                                }
+                            });
                         }
                     }
                 }

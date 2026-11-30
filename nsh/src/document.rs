@@ -253,6 +253,16 @@ impl Document {
         Ok(())
     }
 
+    /// 明确覆盖磁盘：跳过版本校验，用于用户在冲突提示里选择“覆盖”。
+    pub fn save_overwrite(&mut self) -> Result<PathBuf, String> {
+        let Some(path) = self.path.clone() else {
+            return Err("未命名文档".into());
+        };
+        self.disk_stamp = None;
+        self.save_as(&path)?;
+        Ok(path)
+    }
+
     /// 磁盘版本是否已不同于上次读取/保存的版本。
     pub fn disk_changed(&self) -> bool {
         let Some(path) = &self.path else {
@@ -706,6 +716,21 @@ mod tests {
         assert!(doc.disk_changed());
         assert!(doc.save().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# 外部修改\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_overwrite_replaces_external_content_on_request() {
+        let dir = std::env::temp_dir().join(format!("solomd-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        std::fs::write(&path, "# 原\n").unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        doc.replace_selection(1, 1, "本地").unwrap();
+        std::fs::write(&path, "# 外部修改\n").unwrap();
+        assert!(doc.save_overwrite().is_ok());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("本地"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
