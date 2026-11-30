@@ -12,7 +12,10 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited, and typewriter mode that keeps the caret line around 42% from the top.
 - **Export**: standalone themed HTML from the menu; PDF through `pandoc` + `typst`, with Chinese text intact.
 - **Multiple windows**: File → New Window starts an independent process, useful for two notes side by side.
-- **Navigation**: recent files and outline sidebar (`⌘⇧1`), word count, character count, and reading time.
+- **Find and jump**: `⌘F` find and replace (case toggle, previous/next, replace all); `⌘P` filters recent files; `⌘⇧1` opens the outline and recents.
+- **File safety**: checks disk mtime every 2 seconds. A clean document reloads when another tool changes it; unsaved edits get a notice and pause autosave.
+- **CJK detail**: Edit → Fix CJK emphasis rewrites `**（重点）**`, which CommonMark refuses, to `（**重点**）`.
+- **Status bar**: cursor line/column, words, characters, lines, and reading time.
 - **AI writing**: select text to get an AI menu. Continue uses the text before the cursor as context. Streamed results can replace, insert, copy, retry, or stop. Only OpenAI-compatible endpoints are supported; API keys live in the system keychain.
 
 ## What this is not
@@ -52,7 +55,8 @@ nsh package --target macos
 3. Select text and press the floating “AI writing” button.
 4. Before the first AI request, fill in provider, base URL, model, and API key in AI settings.
 5. `⌘⇧1` opens recent files and the outline; `⌘/` switches source mode.
-6. The File menu exports HTML/PDF and opens independent new windows.
+6. `⌘F` finds and replaces; `⌘P` opens recent files; the File menu exports HTML/PDF and opens independent new windows.
+7. The View menu sets reading width, body font size, appearance, focus mode, and typewriter mode.
 
 ## Design choices
 
@@ -72,6 +76,7 @@ nsh/
   src/highlight.rs syntect code highlighting through RichEditor decorations
   src/mermaid.rs  Mermaid fence ↔ atom node, SVG rendering
   src/export.rs   HTML export, pandoc/typst PDF export
+  src/find.rs     in-document matches with UTF-16 positions
   theme.json      warm paper theme (light/dark)
   nsh.json        app metadata, file types, packaging
 docs/adr/         architecture decisions
