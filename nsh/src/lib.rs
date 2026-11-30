@@ -192,6 +192,68 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let reload_now: Rc<dyn Fn(PathBuf)> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move |path: PathBuf| {
+            let result = doc.borrow_mut().open_path(&path);
+            match result {
+                Ok(()) => {
+                    source_mode.set(false);
+                    source_text.set(SharedString::default());
+                    find_open.set(false);
+                    find_matches.set(Vec::new());
+                    find_active.set(0);
+                    external_conflict.set(false);
+                    message.set(Some("已重新载入".into()));
+                    revision.update(|r| *r += 1);
+                    refresh();
+                }
+                Err(error) => message.set(Some(error)),
+            }
+        }
+    });
+
+    let reload_doc: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let reload_now = reload_now.clone();
+        move || {
+            let Some(path) = doc.borrow().path.clone() else {
+                message.set(Some("当前没有可重新载入的文件".into()));
+                return;
+            };
+            if !doc.borrow().dirty {
+                reload_now(path);
+                return;
+            }
+            let reload_now = reload_now.clone();
+            spawn(async move {
+                let options = nsh_base::AlertDialogOptions {
+                    title: Some("重新载入".into()),
+                    description: Some("磁盘内容会替换当前文档，未保存修改将丢失。".into()),
+                    actions: vec![
+                        nsh_base::AlertDialogAction {
+                            label: "取消".into(),
+                            role: nsh_base::AlertDialogRole::Cancel,
+                            id: "cancel".into(),
+                        },
+                        nsh_base::AlertDialogAction {
+                            label: "重新载入".into(),
+                            role: nsh_base::AlertDialogRole::Destructive,
+                            id: "reload".into(),
+                        },
+                    ],
+                    ..nsh_base::AlertDialogOptions::default()
+                };
+                if let Ok(result) = nsh_base::AlertDialog::show(options).await
+                    && result.action.as_deref() == Some("reload")
+                {
+                    reload_now(path);
+                }
+            });
+        }
+    });
+
     let open_dialog: Rc<dyn Fn()> = Rc::new({
         let open_doc = open_doc.clone();
         move || {
@@ -949,6 +1011,7 @@ pub fn App() -> impl IntoElement {
         let export_pdf = export_pdf.clone();
         let new_doc = new_doc.clone();
         let new_window = new_window.clone();
+        let reload_doc = reload_doc.clone();
         let toggle_sidebar = toggle_sidebar.clone();
         let toggle_source = toggle_source.clone();
         let undo = undo.clone();
@@ -978,6 +1041,9 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("打开…")
                         .shortcut("mod+o")
                         .on_select(move || open_dialog()),
+                    MenuItem::new("重新载入")
+                        .shortcut("mod+shift+r")
+                        .on_select(move || reload_doc()),
                     MenuItem::separator(),
                     MenuItem::new("保存")
                         .shortcut("mod+s")
