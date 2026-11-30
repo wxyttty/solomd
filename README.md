@@ -9,7 +9,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Source mode**: `⌘/` switches between the rich document and raw Markdown. Front matter and line endings survive the round trip.
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
 - **Code and diagrams**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view, and source mode edits the fence.
-- **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited, and typewriter mode that keeps the caret line around 42% from the top.
+- **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited, typewriter mode that keeps the caret line around 42% from the top, and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
 - **Export**: standalone themed HTML from the menu; PDF through `pandoc` + `typst`, with Chinese text intact.
 - **Multiple windows**: File → New Window starts an independent process, useful for two notes side by side.
 - **Find and jump**: `⌘F` find and replace (case toggle, previous/next, replace all); `⌘P` filters recent files; `⌘⇧1` opens the outline and recents.
