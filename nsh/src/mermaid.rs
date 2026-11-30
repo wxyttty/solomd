@@ -3,7 +3,8 @@
 //! 磁盘上仍是标准 ```mermaid 围栏；进入编辑器时转成 `mermaid` 节点，保存时转回
 //! 代码围栏。atom 节点不能直接编辑，改图请用源码模式（⌘/）。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nsh_base::rich_editor::{
     extensions::Extension,
@@ -35,6 +36,23 @@ pub fn node_views() -> NodeViews {
 
 struct MermaidView;
 
+fn render_svg(source: &str) -> Result<String, String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(svg) = cache
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(source).cloned())
+    {
+        return Ok(svg);
+    }
+    let svg = mermaid_rs_renderer::render(source).map_err(|error| error.to_string())?;
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(source.to_string(), svg.clone());
+    }
+    Ok(svg)
+}
+
 impl NodeView for MermaidView {
     fn create(&self, _cx: &NodeViewCx, node: &Node) -> AnyElement {
         let source = node
@@ -42,7 +60,7 @@ impl NodeView for MermaidView {
             .get("source")
             .and_then(Value::as_str)
             .unwrap_or("");
-        match mermaid_rs_renderer::render(source) {
+        match render_svg(source) {
             Ok(svg) => view()
                 .w_full()
                 .my(px(8.0))
