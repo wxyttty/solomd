@@ -41,6 +41,8 @@ pub struct Settings {
     pub show_sidebar: bool,
     #[serde(default)]
     pub focus_mode: bool,
+    #[serde(default)]
+    pub typewriter: bool,
     #[serde(default = "default_appearance")]
     pub appearance: String,
     #[serde(default)]
@@ -67,6 +69,7 @@ impl Default for Settings {
             font_size: default_font_size(),
             show_sidebar: false,
             focus_mode: false,
+            typewriter: false,
             appearance: default_appearance(),
             ai: AiSettings::default(),
         }

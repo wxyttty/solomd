@@ -93,6 +93,8 @@ pub fn App() -> impl IntoElement {
     let recent = signal(settings.borrow().recent.clone());
     let sidebar = signal(settings.borrow().show_sidebar);
     let focus_mode = signal(settings.borrow().focus_mode);
+    let typewriter = signal(settings.borrow().typewriter);
+    let editor_scroll = element_ref();
     let message = signal(initial_error);
     let export_running = signal(false);
     let revision = signal(0u64);
@@ -419,6 +421,16 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let toggle_typewriter: Rc<dyn Fn()> = Rc::new({
+        let settings = settings.clone();
+        move || {
+            let next = !typewriter.get();
+            typewriter.set(next);
+            settings.borrow_mut().typewriter = next;
+            settings.borrow().save();
+        }
+    });
+
     let toggle_source: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -691,6 +703,7 @@ pub fn App() -> impl IntoElement {
         let set_appearance = set_appearance.clone();
         let set_width = set_width.clone();
         let toggle_focus = toggle_focus.clone();
+        let toggle_typewriter = toggle_typewriter.clone();
         set_application_menu(Some(vec![
             MenuItem::submenu(
                 "文件",
@@ -748,6 +761,9 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("专注模式")
                         .checked(focus_mode.get())
                         .on_select(move || toggle_focus()),
+                    MenuItem::new("打字机模式")
+                        .checked(typewriter.get())
+                        .on_select(move || toggle_typewriter()),
                     MenuItem::separator(),
                     MenuItem::submenu(
                         "阅读宽度",
@@ -945,99 +961,103 @@ pub fn App() -> impl IntoElement {
                     ))
                 })
                 .child(
-                    view()
-                        .flex_1()
-                        .h_full()
-                        .items_center()
-                        .overflow_hidden()
-                        .child(
-                            view()
-                                .h_full()
-                                .w_full()
-                                .max_w(move || px(width.get()))
-                                .child(dynamic({
-                                    let session = doc.borrow().session.clone();
-                                    let on_change = on_change.clone();
-                                    let on_source_change = on_source_change.clone();
-                                    let open_ai = open_ai.clone();
-                                    let doc_for_selection = doc.clone();
-                                    let refresh_for_drop = refresh.clone();
-                                    let message_for_drop = message;
-                                    move || {
-                                        let focus = focus_mode.get();
-                                        if source_mode.get() {
-                                            let cb = on_source_change.clone();
-                                            editor()
-                                                .value(move || Some(source_text.get()))
-                                                .language("markdown")
-                                                .line_numbers(false)
-                                                .soft_wrap(true)
-                                                .font_size(px(15.0))
-                                                .line_height(px(24.0))
-                                                .size_full()
-                                                .test_id("source-editor")
-                                                .auto_focus(true)
-                                                .classes(source_editor_classes())
-                                                .on_change(move |value: &SharedString| cb(value))
-                                                .into_element()
-                                        } else {
-                                            let cb = on_change.clone();
-                                            let open = open_ai.clone();
-                                            let doc_for_selection = doc_for_selection.clone();
-                                            let drop_doc = doc_for_selection.clone();
-                                            let drop_refresh = refresh_for_drop.clone();
-                                            let drop_message = message_for_drop;
-                                            let paste_doc = doc_for_selection.clone();
-                                            let paste_refresh = refresh_for_drop.clone();
-                                            let paste_message = message_for_drop;
-                                            rich_editor()
-                                                .editor(session.clone())
-                                                .size_full()
-                                                .test_id("editor")
-                                                .auto_focus(true)
-                                                .focus_mode(Some("deepest".into()))
-                                                .classes(editor_classes(focus))
-                                                .placeholder("开始写作，或按 ⌘O 打开 Markdown 文件")
-                                                .on_change(move |change: &RichEditorChange| {
-                                                    cb(change)
-                                                })
-                                                .on_file_drop({
-                                                    let doc = drop_doc.clone();
-                                                    let refresh = drop_refresh.clone();
-                                                    let message = drop_message;
-                                                    move |event: &FileDropEvent| {
-                                                        let paths: Vec<PathBuf> = event
-                                                            .uris
-                                                            .iter()
-                                                            .filter_map(|uri| {
-                                                                uri.strip_prefix("file://")
-                                                                    .map(percent_decode)
-                                                            })
-                                                            .map(PathBuf::from)
-                                                            .collect();
-                                                        insert_images(
-                                                            &doc, &refresh, &message, paths,
-                                                        );
-                                                    }
-                                                })
-                                                .on_paste_files({
-                                                    let doc = paste_doc.clone();
-                                                    let refresh = paste_refresh.clone();
-                                                    let message = paste_message;
-                                                    move |paste: &RichEditorPastedFiles| {
-                                                        let dir = doc.borrow().assets_dir();
-                                                        let mut errors = Vec::new();
-                                                        for file in &paste.files {
-                                                            match save_image_file(
-                                                                &dir, &file.name, &file.mime,
-                                                                &file.data,
-                                                            ) {
-                                                                Ok(path) => {
-                                                                    let alt = Path::new(&file.name)
-                                                                        .file_stem()
-                                                                        .and_then(|s| s.to_str())
-                                                                        .unwrap_or("图片");
-                                                                    if let Err(e) = doc
+                    view().flex_1().h_full().overflow_hidden().child(
+                        scroll().size_full().element_ref(&editor_scroll).child(
+                            view().w_full().items_center().child(
+                                view()
+                                    .w_full()
+                                    .max_w(move || px(width.get()))
+                                    .child(dynamic({
+                                        let session = doc.borrow().session.clone();
+                                        let on_change = on_change.clone();
+                                        let on_source_change = on_source_change.clone();
+                                        let open_ai = open_ai.clone();
+                                        let doc_for_selection = doc.clone();
+                                        let scroll_for_selection = editor_scroll;
+                                        let refresh_for_drop = refresh.clone();
+                                        let message_for_drop = message;
+                                        move || {
+                                            let focus = focus_mode.get();
+                                            if source_mode.get() {
+                                                let cb = on_source_change.clone();
+                                                editor()
+                                                    .value(move || Some(source_text.get()))
+                                                    .language("markdown")
+                                                    .line_numbers(false)
+                                                    .soft_wrap(true)
+                                                    .font_size(px(15.0))
+                                                    .line_height(px(24.0))
+                                                    .h(px(680.0))
+                                                    .test_id("source-editor")
+                                                    .auto_focus(true)
+                                                    .classes(source_editor_classes())
+                                                    .on_change(move |value: &SharedString| {
+                                                        cb(value)
+                                                    })
+                                                    .into_element()
+                                            } else {
+                                                let cb = on_change.clone();
+                                                let open = open_ai.clone();
+                                                let doc_for_selection = doc_for_selection.clone();
+                                                let drop_doc = doc_for_selection.clone();
+                                                let drop_refresh = refresh_for_drop.clone();
+                                                let drop_message = message_for_drop;
+                                                let paste_doc = doc_for_selection.clone();
+                                                let paste_refresh = refresh_for_drop.clone();
+                                                let paste_message = message_for_drop;
+                                                rich_editor()
+                                                    .editor(session.clone())
+                                                    .w_full()
+                                                    .test_id("editor")
+                                                    .auto_focus(true)
+                                                    .focus_mode(Some("deepest".into()))
+                                                    .classes(editor_classes(focus))
+                                                    .placeholder(
+                                                        "开始写作，或按 ⌘O 打开 Markdown 文件",
+                                                    )
+                                                    .on_change(move |change: &RichEditorChange| {
+                                                        cb(change)
+                                                    })
+                                                    .on_file_drop({
+                                                        let doc = drop_doc.clone();
+                                                        let refresh = drop_refresh.clone();
+                                                        let message = drop_message;
+                                                        move |event: &FileDropEvent| {
+                                                            let paths: Vec<PathBuf> = event
+                                                                .uris
+                                                                .iter()
+                                                                .filter_map(|uri| {
+                                                                    uri.strip_prefix("file://")
+                                                                        .map(percent_decode)
+                                                                })
+                                                                .map(PathBuf::from)
+                                                                .collect();
+                                                            insert_images(
+                                                                &doc, &refresh, &message, paths,
+                                                            );
+                                                        }
+                                                    })
+                                                    .on_paste_files({
+                                                        let doc = paste_doc.clone();
+                                                        let refresh = paste_refresh.clone();
+                                                        let message = paste_message;
+                                                        move |paste: &RichEditorPastedFiles| {
+                                                            let dir = doc.borrow().assets_dir();
+                                                            let mut errors = Vec::new();
+                                                            for file in &paste.files {
+                                                                match save_image_file(
+                                                                    &dir, &file.name, &file.mime,
+                                                                    &file.data,
+                                                                ) {
+                                                                    Ok(path) => {
+                                                                        let alt =
+                                                                            Path::new(&file.name)
+                                                                                .file_stem()
+                                                                                .and_then(|s| {
+                                                                                    s.to_str()
+                                                                                })
+                                                                                .unwrap_or("图片");
+                                                                        if let Err(e) = doc
                                                                         .borrow_mut()
                                                                         .insert_image(
                                                                             &path.to_string_lossy(),
@@ -1046,77 +1066,106 @@ pub fn App() -> impl IntoElement {
                                                                     {
                                                                         errors.push(e);
                                                                     }
+                                                                    }
+                                                                    Err(e) => errors.push(e),
                                                                 }
-                                                                Err(e) => errors.push(e),
+                                                            }
+                                                            let uris: Vec<PathBuf> = paste
+                                                                .uris
+                                                                .iter()
+                                                                .filter_map(|uri| {
+                                                                    file_uri_to_path(uri)
+                                                                })
+                                                                .collect();
+                                                            if !uris.is_empty() {
+                                                                insert_images(
+                                                                    &doc, &refresh, &message, uris,
+                                                                );
+                                                            } else {
+                                                                if !errors.is_empty() {
+                                                                    message.set(Some(
+                                                                        errors.join("；"),
+                                                                    ));
+                                                                }
+                                                                refresh();
                                                             }
                                                         }
-                                                        let uris: Vec<PathBuf> = paste
-                                                            .uris
-                                                            .iter()
-                                                            .filter_map(|uri| file_uri_to_path(uri))
-                                                            .collect();
-                                                        if !uris.is_empty() {
-                                                            insert_images(
-                                                                &doc, &refresh, &message, uris,
-                                                            );
-                                                        } else {
-                                                            if !errors.is_empty() {
-                                                                message
-                                                                    .set(Some(errors.join("；")));
-                                                            }
-                                                            refresh();
-                                                        }
-                                                    }
-                                                })
-                                                .on_selection_change(
-                                                    move |sel: &RichEditorSelection| {
-                                                        let state = doc_for_selection
-                                                            .borrow()
-                                                            .session
-                                                            .state();
-                                                        let from = sel.from as usize;
-                                                        let to = sel.to as usize;
-                                                        let text = if sel.empty {
-                                                            String::new()
-                                                        } else {
-                                                            state.doc().text_between(
+                                                    })
+                                                    .on_selection_change(
+                                                        move |sel: &RichEditorSelection| {
+                                                            let state = doc_for_selection
+                                                                .borrow()
+                                                                .session
+                                                                .state();
+                                                            let from = sel.from as usize;
+                                                            let to = sel.to as usize;
+                                                            let text = if sel.empty {
+                                                                String::new()
+                                                            } else {
+                                                                state.doc().text_between(
+                                                                    from,
+                                                                    to,
+                                                                    Some("\n"),
+                                                                    Some("\n"),
+                                                                )
+                                                            };
+                                                            selection.set(SelectionInfo {
                                                                 from,
                                                                 to,
-                                                                Some("\n"),
-                                                                Some("\n"),
-                                                            )
-                                                        };
-                                                        selection.set(SelectionInfo {
-                                                            from,
-                                                            to,
-                                                            empty: sel.empty,
-                                                            text,
-                                                        });
-                                                    },
-                                                )
-                                                .bubble_menu(dynamic(move || {
-                                                    if selection.get().empty {
-                                                        return view().into_element();
-                                                    }
-                                                    let open = open.clone();
-                                                    view()
-                                                        .px(px(6.0))
-                                                        .py(px(4.0))
-                                                        .rounded(px(7.0))
-                                                        .bg(move || theme().popover)
-                                                        .border(px(1.0))
-                                                        .border_color(move || theme().border)
-                                                        .shadow_sm()
-                                                        .child(bar_button("AI 写作", move || {
-                                                            open()
-                                                        }))
-                                                        .into_element()
-                                                }))
-                                                .into_element()
+                                                                empty: sel.empty,
+                                                                text,
+                                                            });
+                                                            if typewriter.get_untracked()
+                                                                && let Some(bounds) =
+                                                                    doc_for_selection
+                                                                        .borrow()
+                                                                        .session
+                                                                        .coords_at_pos(
+                                                                            sel.head as usize,
+                                                                        )
+                                                            {
+                                                                let viewport =
+                                                                    (nsh_core::element::window()
+                                                                        .height
+                                                                        .0
+                                                                        - 72.0)
+                                                                        .max(200.0);
+                                                                let target = (bounds.origin.y.0
+                                                                    - viewport * 0.42)
+                                                                    .max(0.0);
+                                                                scroll_for_selection.scroll_to(
+                                                                    point(px(0.0), px(target)),
+                                                                    false,
+                                                                );
+                                                            }
+                                                        },
+                                                    )
+                                                    .bubble_menu(dynamic(move || {
+                                                        if selection.get().empty {
+                                                            return view().into_element();
+                                                        }
+                                                        let open = open.clone();
+                                                        view()
+                                                            .px(px(6.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(move || theme().popover)
+                                                            .border(px(1.0))
+                                                            .border_color(move || theme().border)
+                                                            .shadow_sm()
+                                                            .child(bar_button(
+                                                                "AI 写作",
+                                                                move || open(),
+                                                            ))
+                                                            .into_element()
+                                                    }))
+                                                    .into_element()
+                                            }
                                         }
-                                    }
-                                })),
+                                    })),
+                            ),
                         ),
+                    ),
                 ),
         )
         .child(
