@@ -1066,11 +1066,21 @@ pub fn App() -> impl IntoElement {
             doc.borrow_mut().dirty = true;
             dirty.set(true);
             revision.update(|r| *r += 1);
-            refresh();
-            if find_open.get_untracked() {
-                recompute_find();
-            }
             let seq = revision.get_untracked();
+            // 统计/大纲/查找都扫全文；120ms 防抖，避免每次按键都 O(n)。
+            {
+                let refresh = refresh.clone();
+                let recompute_find = recompute_find.clone();
+                set_timeout(Duration::from_millis(120), move || {
+                    if revision.get_untracked() != seq {
+                        return;
+                    }
+                    refresh();
+                    if find_open.get_untracked() {
+                        recompute_find();
+                    }
+                });
+            }
             let doc = doc.clone();
             set_timeout(Duration::from_millis(800), move || {
                 if revision.get_untracked() != seq {
