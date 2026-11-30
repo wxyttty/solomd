@@ -119,6 +119,9 @@ pub fn App() -> impl IntoElement {
     let find_active = signal(0usize);
     let cursor_line = signal(1usize);
     let cursor_column = signal(1usize);
+    let quick_open = signal(false);
+    let quick_query = signal(String::new());
+    let quick_results = signal(Vec::<String>::new());
     let ai_open = signal(false);
     let ai_settings_open = signal(false);
     let ai_state = signal(AiState::Idle);
@@ -817,6 +820,30 @@ pub fn App() -> impl IntoElement {
 
     let close_find: Rc<dyn Fn()> = Rc::new(move || find_open.set(false));
 
+    let recompute_quick: Rc<dyn Fn()> = Rc::new({
+        move || {
+            let query = quick_query.get_untracked().to_lowercase();
+            let results = recent
+                .get_untracked()
+                .into_iter()
+                .filter(|path| query.is_empty() || path.to_lowercase().contains(&query))
+                .take(8)
+                .collect();
+            quick_results.set(results);
+        }
+    });
+
+    let open_quick: Rc<dyn Fn()> = Rc::new({
+        let recompute = recompute_quick.clone();
+        move || {
+            quick_query.set(String::new());
+            recompute();
+            quick_open.set(true);
+        }
+    });
+
+    let close_quick: Rc<dyn Fn()> = Rc::new(move || quick_open.set(false));
+
     // 文件菜单与快捷键。
     {
         let open_dialog = open_dialog.clone();
@@ -838,6 +865,7 @@ pub fn App() -> impl IntoElement {
         let toggle_typewriter = toggle_typewriter.clone();
         let open_find = open_find.clone();
         let goto_find = goto_find.clone();
+        let open_quick = open_quick.clone();
         set_application_menu(Some(vec![
             MenuItem::submenu(
                 "文件",
@@ -900,6 +928,9 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("大纲与最近")
                         .shortcut("mod+shift+1")
                         .on_select(move || toggle_sidebar()),
+                    MenuItem::new("快速打开")
+                        .shortcut("mod+p")
+                        .on_select(move || open_quick()),
                     MenuItem::new("源码模式")
                         .shortcut("mod+/")
                         .on_select(move || toggle_source()),
@@ -989,6 +1020,10 @@ pub fn App() -> impl IntoElement {
         move |_| toggle_source()
     });
 
+    on_key("mod+p", {
+        let open_quick = open_quick.clone();
+        move |_| open_quick()
+    });
     on_key("mod+f", {
         let open_find = open_find.clone();
         move |_| open_find()
@@ -1763,6 +1798,144 @@ pub fn App() -> impl IntoElement {
                         .child(body),
                 )
                 .into_element()
+        }))
+        .child(dynamic({
+            let recompute = recompute_quick.clone();
+            let open_doc = open_doc.clone();
+            let close = close_quick.clone();
+            move || {
+                if !quick_open.get() {
+                    return view().into_element();
+                }
+                let open_first = {
+                    let open_doc = open_doc.clone();
+                    let close = close.clone();
+                    Rc::new(move || {
+                        if let Some(path) = quick_results.get_untracked().first() {
+                            open_doc(PathBuf::from(path));
+                            close();
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                let on_submit = open_first.clone();
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .flex_col()
+                    .items_center()
+                    .pt(px(80.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(520.0))
+                            .flex_col()
+                            .rounded(px(10.0))
+                            .bg(move || theme().popover)
+                            .border(px(1.0))
+                            .border_color(move || theme().border)
+                            .shadow_lg()
+                            .overflow_hidden()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .border_b(px(1.0))
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        input()
+                                            .auto_focus(true)
+                                            .value(move || quick_query.get())
+                                            .placeholder("搜索最近文件…")
+                                            .test_id("快速搜索")
+                                            .h(px(28.0))
+                                            .flex_1()
+                                            .on_change({
+                                                let recompute = recompute.clone();
+                                                move |text: &str| {
+                                                    quick_query.set(text.to_string());
+                                                    recompute();
+                                                }
+                                            })
+                                            .on_submit(move |_: &str| on_submit()),
+                                    )
+                                    .child(bar_button("关闭", {
+                                        let close = close.clone();
+                                        move || close()
+                                    })),
+                            )
+                            .child(dynamic({
+                                let open_doc = open_doc.clone();
+                                let close = close.clone();
+                                move || {
+                                    let results = quick_results.get();
+                                    if results.is_empty() {
+                                        return view()
+                                            .p(px(12.0))
+                                            .child(
+                                                text("没有最近文件")
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().muted_foreground),
+                                            )
+                                            .into_element();
+                                    }
+                                    let rows = results
+                                        .into_iter()
+                                        .map(|path| {
+                                            let buffer = PathBuf::from(&path);
+                                            let name = buffer
+                                                .file_name()
+                                                .map(|name| name.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| path.clone());
+                                            let parent = buffer
+                                                .parent()
+                                                .map(|dir| dir.to_string_lossy().to_string())
+                                                .unwrap_or_default();
+                                            let open = open_doc.clone();
+                                            let close = close.clone();
+                                            view()
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(5.0))
+                                                .hover(|style| style.bg(move || theme().accent))
+                                                .on_press(move || {
+                                                    open(buffer.clone());
+                                                    close();
+                                                })
+                                                .child(
+                                                    view()
+                                                        .flex_col()
+                                                        .child(
+                                                            text(name)
+                                                                .text_size(px(12.0))
+                                                                .text_color(move || {
+                                                                    theme().foreground
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            text(parent)
+                                                                .text_size(px(10.0))
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                })
+                                                                .text_overflow(
+                                                                    nsh_core::EllipsizeMode::Middle,
+                                                                ),
+                                                        ),
+                                                )
+                                        })
+                                        .collect::<Vec<_>>();
+                                    view().p(px(6.0)).flex_col().children(rows).into_element()
+                                }
+                            })),
+                    )
+                    .into_element()
+            }
         }))
 }
 
