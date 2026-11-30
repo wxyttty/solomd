@@ -9,7 +9,7 @@ mod export;
 mod find;
 mod highlight;
 mod mermaid;
-mod settings;
+pub mod settings;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
