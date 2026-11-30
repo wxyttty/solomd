@@ -104,6 +104,7 @@ pub fn App() -> impl IntoElement {
     let export_running = signal(false);
     let revision = signal(0u64);
     let width = signal(settings.borrow().reading_width);
+    let font_size = signal(settings.borrow().font_size);
     let source_mode = signal(false);
     let source_text = signal(SharedString::default());
     let selection = signal(SelectionInfo {
@@ -418,6 +419,15 @@ pub fn App() -> impl IntoElement {
         move |value: f32| {
             width.set(value);
             settings.borrow_mut().reading_width = value;
+            settings.borrow().save();
+        }
+    });
+
+    let set_font_size: Rc<dyn Fn(f32)> = Rc::new({
+        let settings = settings.clone();
+        move |value: f32| {
+            font_size.set(value);
+            settings.borrow_mut().font_size = value;
             settings.borrow().save();
         }
     });
@@ -821,6 +831,7 @@ pub fn App() -> impl IntoElement {
         let select_all = select_all.clone();
         let set_appearance = set_appearance.clone();
         let set_width = set_width.clone();
+        let set_font_size = set_font_size.clone();
         let toggle_focus = toggle_focus.clone();
         let toggle_typewriter = toggle_typewriter.clone();
         let open_find = open_find.clone();
@@ -911,6 +922,23 @@ pub fn App() -> impl IntoElement {
                             MenuItem::new("宽 · 920").on_select({
                                 let set_width = set_width.clone();
                                 move || set_width(920.0)
+                            }),
+                        ],
+                    ),
+                    MenuItem::submenu(
+                        "字号",
+                        vec![
+                            MenuItem::new("小 · 14").on_select({
+                                let set_font_size = set_font_size.clone();
+                                move || set_font_size(14.0)
+                            }),
+                            MenuItem::new("标准 · 16").on_select({
+                                let set_font_size = set_font_size.clone();
+                                move || set_font_size(16.0)
+                            }),
+                            MenuItem::new("大 · 18").on_select({
+                                let set_font_size = set_font_size.clone();
+                                move || set_font_size(18.0)
                             }),
                         ],
                     ),
@@ -1236,6 +1264,7 @@ pub fn App() -> impl IntoElement {
                                                 let message_for_drop = message;
                                                 move || {
                                                     let focus = focus_mode.get();
+                                                    let size = font_size.get();
                                                     if source_mode.get() {
                                                         let cb = on_source_change.clone();
                                                         editor()
@@ -1273,7 +1302,7 @@ pub fn App() -> impl IntoElement {
                                                         .test_id("editor")
                                                         .auto_focus(true)
                                                         .focus_mode(Some("deepest".into()))
-                                                        .classes(editor_classes(focus))
+                                                        .classes(editor_classes(focus, size))
                                                         .placeholder(
                                                             "开始写作，或按 ⌘O 打开 Markdown 文件",
                                                         )
@@ -2141,14 +2170,18 @@ fn source_editor_classes() -> EditorClasses {
     classes
 }
 
-fn editor_classes(focus: bool) -> RichEditorClasses {
+fn editor_classes(focus: bool, font_size: f32) -> RichEditorClasses {
     let mut classes = RichEditorClasses::default();
     let dim = if focus { " opacity-40" } else { "" };
     classes.content = Some("px-10 py-10".into());
+    classes.root = Some(format!("text-[{font_size}px] leading-[1.75]").into());
     classes.placeholder = Some("text-muted-foreground".into());
     classes.focused_node = Some("opacity-100".into());
     let mut nodes = BTreeMap::new();
-    nodes.insert("paragraph".into(), format!("text-base leading-7 my-3{dim}"));
+    nodes.insert(
+        "paragraph".into(),
+        format!("text-[{font_size}px] leading-[1.75] my-3{dim}"),
+    );
     nodes.insert(
         "heading[level=1]".into(),
         format!("text-3xl font-bold leading-tight mt-8 mb-4{dim}"),
