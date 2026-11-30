@@ -117,6 +117,8 @@ pub fn App() -> impl IntoElement {
     let find_case = signal(false);
     let find_matches = signal(Vec::<(usize, usize)>::new());
     let find_active = signal(0usize);
+    let cursor_line = signal(1usize);
+    let cursor_column = signal(1usize);
     let ai_open = signal(false);
     let ai_settings_open = signal(false);
     let ai_state = signal(AiState::Idle);
@@ -1513,6 +1515,9 @@ pub fn App() -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(12.0))
+                        .child(text(move || {
+                            format!("第 {} 行，第 {} 列", cursor_line.get(), cursor_column.get())
+                        }))
                         .child(text(move || status_text(stats.get()))),
                 ),
         )
