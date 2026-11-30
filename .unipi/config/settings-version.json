@@ -1,0 +1,19 @@
+{
+  "migrated_version": "3.0.0",
+  "finalized": false,
+  "appliedAt": "2026-11-05T07:31:59.950Z",
+  "log": [
+    {
+      "action": "skipped:missing",
+      "from": "/Users/wxy/code/solomd/.unipi/config/compactor.json"
+    },
+    {
+      "action": "skipped:missing",
+      "from": "/Users/wxy/code/solomd/.unipi/fusion-preset.json"
+    },
+    {
+      "action": "skipped:missing",
+      "from": "/Users/wxy/code/solomd/.unipi/config/background-tasks.json"
+    }
+  ]
+}

@@ -1,0 +1,598 @@
+//! 单文档模型：磁盘 Markdown、front matter、换行符与 RichEditor 会话。
+//!
+//! 富文本文档与源码之间只在接口处转换：读盘 -> 切 front matter -> Markdown
+//! 解析为文档；保存时反向序列化并原样带回 front matter 与换行符。
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nsh_base::rich_editor::{
+    commands::CommandRegistry,
+    extensions::{ExtensionManager, kit, markdown::markdown},
+    formats::{DocFormat, MarkdownFormat},
+    model::{Schema, Slice},
+    state::{EditorState, EditorStateConfig, Plugin, TextSelection},
+    view::{EditorSession, NodeViews},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Eol {
+    Lf,
+    Crlf,
+}
+
+impl Eol {
+    fn detect(text: &str) -> Self {
+        let crlf = text.matches("\r\n").count();
+        let lf = text.matches('\n').count();
+        if crlf > 0 && crlf * 2 >= lf {
+            Self::Crlf
+        } else {
+            Self::Lf
+        }
+    }
+
+    fn normalize(self, text: &str) -> String {
+        let lf = text.replace("\r\n", "\n").replace('\r', "\n");
+        match self {
+            Self::Lf => lf,
+            Self::Crlf => lf.replace('\n', "\r\n"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub words: usize,
+    pub chars: usize,
+    pub minutes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineItem {
+    /// 文档位置（标题节点后一个位置），用来放光标。
+    pub pos: usize,
+    pub level: u8,
+    pub text: String,
+}
+
+pub struct Document {
+    pub path: Option<PathBuf>,
+    pub dirty: bool,
+    pub session: EditorSession,
+    /// 源码模式下的整份源码；保存时优先于富文本序列化。
+    source_override: Option<String>,
+    /// front matter 原文（含上下 `---`，不含结尾换行）。
+    front_matter: String,
+    eol: Eol,
+    schema: Schema,
+    plugins: Vec<Plugin>,
+    commands: Arc<CommandRegistry>,
+}
+
+impl Document {
+    pub fn new() -> Self {
+        let manager = ExtensionManager::with_core(vec![kit::starter_kit(), kit::table_kit()])
+            .expect("starter kit");
+        let schema = manager.schema().clone();
+        let plugins = manager.plugins();
+        let commands = manager.commands().clone();
+        let mut doc = Self {
+            path: None,
+            dirty: false,
+            session: EditorSession::new(empty_state(&schema, &plugins), NodeViews::new()),
+            source_override: None,
+            front_matter: String::new(),
+            eol: Eol::Lf,
+            schema,
+            plugins,
+            commands,
+        };
+        doc.reset_text(None, String::new()).ok();
+        doc
+    }
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let mut doc = Self::new();
+        doc.open_path(path)?;
+        Ok(doc)
+    }
+
+    pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
+        let raw =
+            fs::read_to_string(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+        self.apply_text(Some(path.to_path_buf()), raw)
+    }
+
+    /// 用一份新的 Markdown 文本替换当前文档；`path` 为 `None` 表示未命名文档。
+    pub fn apply_text(&mut self, path: Option<PathBuf>, raw: String) -> Result<(), String> {
+        let eol = Eol::detect(&raw);
+        let text = strip_bom(&eol.normalize(&raw));
+        let (front_matter, body) = split_front_matter(&text);
+        let body = absolutize_image_paths(&body, path.as_deref().and_then(Path::parent));
+        let state = self.build_state(&body)?;
+        self.session.update_state(state);
+        self.path = path;
+        self.front_matter = front_matter;
+        self.eol = eol;
+        self.source_override = None;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// 源码模式写回：整份源码（含 front matter）重新解析。
+    pub fn apply_source(&mut self, source: &str) -> Result<(), String> {
+        let eol = Eol::detect(source);
+        let text = strip_bom(&eol.normalize(source));
+        let (front_matter, body) = split_front_matter(&text);
+        let body = absolutize_image_paths(&body, self.path.as_deref().and_then(Path::parent));
+        let state = self.build_state(&body)?;
+        self.session.update_state(state);
+        self.front_matter = front_matter;
+        self.eol = eol;
+        self.source_override = None;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// 进入源码模式：把当前富文本序列化为整份源码，之后的保存直接写它。
+    pub fn begin_source(&mut self) -> Result<String, String> {
+        let text = self.current_markdown()?;
+        self.source_override = Some(text.clone());
+        Ok(text)
+    }
+
+    /// 源码模式下的编辑：只更新待保存文本，不在每次按键时重解析。
+    pub fn set_source(&mut self, text: String) {
+        self.source_override = Some(text);
+        self.dirty = true;
+    }
+
+    /// 离开源码模式：把源码解析回富文本；解析失败时保留源码并报错。
+    pub fn end_source(&mut self) -> Result<(), String> {
+        let Some(source) = self.source_override.clone() else {
+            return Ok(());
+        };
+        self.apply_source(&source)
+    }
+
+    pub fn reset_text(&mut self, path: Option<PathBuf>, raw: String) -> Result<(), String> {
+        self.apply_text(path, raw)
+    }
+
+    fn build_state(&self, body: &str) -> Result<EditorState, String> {
+        let parsed = MarkdownFormat::default()
+            .parse(&self.schema, body)
+            .map_err(|e| format!("Markdown 解析失败：{e}"))?;
+        let mut plugins = markdown(Default::default());
+        plugins.extend(self.plugins.iter().cloned());
+        EditorState::create(
+            EditorStateConfig::new(self.schema.clone())
+                .doc(parsed)
+                .plugins(plugins),
+        )
+        .map_err(|e| format!("编辑器状态创建失败：{e}"))
+    }
+
+    /// 当前文档对应的完整文件内容（front matter + 正文，原换行符）。
+    pub fn current_markdown(&self) -> Result<String, String> {
+        if let Some(source) = &self.source_override {
+            return Ok(source.clone());
+        }
+        let body = MarkdownFormat::default()
+            .serialize(self.session.state().doc())
+            .map_err(|e| format!("Markdown 序列化失败：{e}"))?;
+        let body = match self.path.as_deref().and_then(Path::parent) {
+            Some(dir) => relativize_image_paths(&body, dir),
+            None => body,
+        };
+        let mut out = String::new();
+        if !self.front_matter.is_empty() {
+            out.push_str(&self.front_matter);
+            out.push('\n');
+        }
+        out.push_str(&body);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        Ok(self.eol.normalize(&out))
+    }
+
+    /// 保存到当前路径；没有路径时返回错误，由调用方走“另存为”。
+    pub fn save(&mut self) -> Result<PathBuf, String> {
+        let Some(path) = self.path.clone() else {
+            return Err("未命名文档".into());
+        };
+        self.save_as(&path)?;
+        Ok(path)
+    }
+
+    pub fn save_as(&mut self, path: &Path) -> Result<(), String> {
+        let text = self.current_markdown()?;
+        atomic_write(path, text.as_bytes())
+            .map_err(|e| format!("保存 {} 失败：{e}", path.display()))?;
+        self.path = Some(path.to_path_buf());
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub fn word_stats(&self) -> Stats {
+        let state = self.session.state();
+        let doc = state.doc();
+        let text = doc.text_between(0, doc.content().size(), Some(" "), Some("\n"));
+        let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+        let words = count_words(&text);
+        let minutes = words.div_ceil(300).max(if words == 0 { 0 } else { 1 });
+        Stats {
+            words,
+            chars,
+            minutes,
+        }
+    }
+
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        let state = self.session.state();
+        let doc = state.doc();
+        let mut out = Vec::new();
+        let mut pos = 1usize;
+        for i in 0..doc.child_count() {
+            let child = doc.child(i);
+            if child.ty().name() == "heading" {
+                let level = child
+                    .attrs()
+                    .get("level")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 6) as u8;
+                out.push(OutlineItem {
+                    pos,
+                    level,
+                    text: child.text_content().trim().to_string(),
+                });
+            }
+            pos += child.node_size();
+        }
+        out
+    }
+
+    /// 图片落盘目录：命名文档用同目录 `assets/`，未命名文档用 `~/Documents/SoloMD/assets/`。
+    pub fn assets_dir(&self) -> PathBuf {
+        match self.path.as_deref().and_then(Path::parent) {
+            Some(dir) => dir.join("assets"),
+            None => dirs::document_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("SoloMD")
+                .join("assets"),
+        }
+    }
+
+    /// 在当前选区插入一张图片；`src` 可以是绝对路径，保存时会转回相对路径。
+    pub fn insert_image(&mut self, src: &str, alt: &str) -> Result<(), String> {
+        let command = self
+            .commands
+            .make(
+                "setImage",
+                &serde_json::json!({ "src": src, "alt": alt }),
+                &self.schema,
+            )
+            .map_err(|e| format!("插入图片失败：{e}"))?;
+        if !self.session.run(&command) {
+            return Err("当前光标位置不能插入图片".into());
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// 把 `text` 当作 Markdown，替换 `from..to`；空范围即插入。
+    pub fn replace_selection(&mut self, from: usize, to: usize, text: &str) -> Result<(), String> {
+        let fragment = MarkdownFormat::default()
+            .parse_fragment(&self.schema, text)
+            .map_err(|e| format!("Markdown 解析失败：{e}"))?;
+        let slice = Slice::max_open(fragment, true);
+        let state = self.session.state();
+        let max = state.doc().content().size();
+        let from = from.min(max);
+        let to = to.min(max).max(from);
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), from, Some(to)));
+        tr.replace_selection(slice);
+        if let Err(error) = self.session.dispatch(tr) {
+            // 行内选区遇到块级内容时，退回纯文本替换，保住用户选中的位置。
+            let state = self.session.state();
+            let mut tr = state.tr();
+            tr.set_selection(TextSelection::create(state.doc(), from, Some(to)));
+            self.session
+                .dispatch(tr)
+                .map_err(|e| format!("替换失败：{e}"))?;
+            if !self.session.paste_text(text) {
+                return Err(format!("替换失败：{error}"));
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// 光标前最近 `max_chars` 个字符，给续写做上下文。
+    pub fn text_before(&self, pos: usize, max_chars: usize) -> String {
+        let state = self.session.state();
+        let doc = state.doc();
+        let pos = pos.min(doc.content().size());
+        let text = doc.text_between(0, pos, Some("\n"), Some("\n"));
+        let count = text.chars().count();
+        if count <= max_chars {
+            return text;
+        }
+        text.chars().skip(count - max_chars).collect()
+    }
+
+    pub fn goto(&self, pos: usize) {
+        let state = self.session.state();
+        let max = state.doc().content().size();
+        let pos = pos.min(max);
+        let mut tr = state.tr();
+        tr.set_selection(nsh_base::rich_editor::state::TextSelection::create(
+            state.doc(),
+            pos,
+            None,
+        ));
+        let _ = self.session.dispatch(tr);
+        self.session.focus();
+    }
+}
+
+fn empty_state(schema: &Schema, plugins_defs: &[Plugin]) -> EditorState {
+    let parsed = MarkdownFormat::default()
+        .parse(schema, "")
+        .expect("empty Markdown");
+    let mut plugins = markdown(Default::default());
+    plugins.extend(plugins_defs.iter().cloned());
+    EditorState::create(
+        EditorStateConfig::new(schema.clone())
+            .doc(parsed)
+            .plugins(plugins),
+    )
+    .expect("empty editor state")
+}
+
+fn strip_bom(text: &str) -> String {
+    text.strip_prefix('\u{feff}').unwrap_or(text).to_string()
+}
+
+/// 拆出开头的 YAML front matter；返回（含上下 `---` 的原文，正文）。
+pub fn split_front_matter(text: &str) -> (String, String) {
+    let Some(first_end) = text.find('\n') else {
+        return (String::new(), text.to_string());
+    };
+    if text[..first_end].trim() != "---" {
+        return (String::new(), text.to_string());
+    }
+    let mut offset = first_end + 1;
+    for line in text[offset..].split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']).trim();
+        offset += line.len();
+        if content == "---" || content == "..." {
+            let fm = text[..offset].trim_end_matches('\n').to_string();
+            return (fm, text[offset..].to_string());
+        }
+    }
+    (String::new(), text.to_string())
+}
+
+/// 重写 Markdown 图片目标；`f` 返回 `None` 时保留原样。
+fn rewrite_image_paths(text: &str, mut f: impl FnMut(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("![") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(mid) = rest.find("](") else {
+            out.push_str(rest);
+            return out;
+        };
+        let inner_start = mid + 2;
+        let Some(close_rel) = rest[inner_start..].find(')') else {
+            out.push_str(rest);
+            return out;
+        };
+        let close = inner_start + close_rel;
+        let inner = &rest[inner_start..close];
+        let (src, suffix) = parse_image_destination(inner);
+        out.push_str(&rest[..inner_start]);
+        match f(src) {
+            Some(new_src) => {
+                if new_src.chars().any(char::is_whitespace) {
+                    out.push('<');
+                    out.push_str(&new_src);
+                    out.push('>');
+                } else {
+                    out.push_str(&new_src);
+                }
+                out.push_str(suffix);
+            }
+            None => out.push_str(inner),
+        }
+        out.push(')');
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_image_destination(inner: &str) -> (&str, &str) {
+    let start = inner.len() - inner.trim_start().len();
+    let trimmed = &inner[start..];
+    if let Some(rest) = trimmed.strip_prefix('<')
+        && let Some(end) = rest.find('>')
+    {
+        return (&rest[..end], &rest[end + 1..]);
+    }
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    (&trimmed[..end], &trimmed[end..])
+}
+
+fn absolutize_image_paths(text: &str, base: Option<&Path>) -> String {
+    let Some(base) = base else {
+        return text.to_string();
+    };
+    rewrite_image_paths(text, |src| {
+        let src = src.trim();
+        if src.is_empty()
+            || src.starts_with('/')
+            || src.starts_with('#')
+            || src.contains("://")
+            || src.starts_with("data:")
+            || src.starts_with("file:")
+        {
+            return None;
+        }
+        let path = base.join(src);
+        path.is_file().then(|| path.to_string_lossy().into_owned())
+    })
+}
+
+fn relativize_image_paths(text: &str, base: &Path) -> String {
+    let base_string = base.to_string_lossy();
+    rewrite_image_paths(text, |src| {
+        let path = Path::new(src);
+        if !path.is_absolute() {
+            return None;
+        }
+        let rel = path.strip_prefix(base_string.as_ref()).ok()?;
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        (!rel.is_empty()).then_some(rel)
+    })
+}
+
+fn count_words(text: &str) -> usize {
+    let mut words = 0;
+    let mut in_latin = false;
+    for c in text.chars() {
+        if is_cjk(c) {
+            words += 1;
+            in_latin = false;
+        } else if c.is_alphanumeric() || c == '\'' || c == '-' {
+            if !in_latin {
+                words += 1;
+                in_latin = true;
+            }
+        } else {
+            in_latin = false;
+        }
+    }
+    words
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+/// 原子写：同目录临时文件 + fsync + rename，避免半截文件。
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "document.md".into());
+    let tmp = dir.join(format!(".{name}.solomd-tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if let Ok(meta) = fs::metadata(path) {
+            let _ = fs::set_permissions(&tmp, meta.permissions());
+        }
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("solomd-{}-{name}.md", std::process::id()))
+    }
+
+    #[test]
+    fn front_matter_round_trips() {
+        let text = "---\ntitle: 测试\ntags:\n  - a\n---\n\n# 标题\n\n正文\n";
+        let (fm, body) = split_front_matter(text);
+        assert!(fm.starts_with("---\ntitle: 测试"));
+        assert!(body.starts_with("\n# 标题"));
+        let doc = Document::new();
+        assert_eq!(doc.front_matter, "");
+        assert!(doc.session.state().doc().child_count() == 1);
+    }
+
+    #[test]
+    fn windows_line_endings_are_kept() {
+        assert_eq!(Eol::detect("a\r\nb\r\n"), Eol::Crlf);
+        assert_eq!(Eol::detect("a\nb\n"), Eol::Lf);
+        assert_eq!(Eol::Crlf.normalize("a\nb\n"), "a\r\nb\r\n");
+    }
+
+    #[test]
+    fn stats_count_chinese_and_latin() {
+        assert_eq!(count_words("你好 world"), 3);
+        assert_eq!(count_words("hello-world"), 1);
+    }
+
+    #[test]
+    fn open_save_round_trip_preserves_front_matter_and_crlf() {
+        let source = temp_path("source");
+        let target = temp_path("target");
+        let text = "---\r\ntitle: 测试\r\n---\r\n\r\n# 标题\r\n\r\n- [ ] 任务\r\n- [x] 完成\r\n\r\n| A | B |\r\n| --- | --- |\r\n| 1 | 2 |\r\n\r\n```rust\r\nfn main() {}\r\n```\r\n";
+        fs::write(&source, text).unwrap();
+        let mut doc = Document::open(&source).unwrap();
+        let saved = doc.current_markdown().unwrap();
+        assert!(saved.starts_with("---\r\ntitle: 测试\r\n---\r\n"));
+        assert!(saved.contains("- [ ] 任务"));
+        assert!(saved.contains("| A | B |"));
+        assert!(saved.contains("```rust"));
+        assert!(saved.contains("\r\n"));
+        doc.save_as(&target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), saved);
+        let _ = fs::remove_file(&source);
+        let _ = fs::remove_file(&target);
+    }
+
+    #[test]
+    fn image_paths_round_trip_and_render_absolute() {
+        let dir = std::env::temp_dir().join(format!("solomd-img-{}", std::process::id()));
+        fs::create_dir_all(dir.join("images")).unwrap();
+        let image = dir.join("images").join("a b.png");
+        fs::write(&image, b"png").unwrap();
+        let path = dir.join("doc.md");
+        fs::write(&path, "![图](<images/a b.png>)\n").unwrap();
+
+        let doc = Document::open(&path).unwrap();
+        let json = doc.session.state().doc().to_json().to_string();
+        assert!(json.contains(&image.to_string_lossy().to_string()));
+        let saved = doc.current_markdown().unwrap();
+        assert!(saved.contains("![图](<images/a b.png>)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_selection_inserts_markdown_blocks() {
+        let mut doc = Document::new();
+        doc.replace_selection(1, 1, "# 你好\n\n世界").unwrap();
+        let saved = doc.current_markdown().unwrap();
+        assert!(saved.contains("# 你好"));
+        assert!(saved.contains("世界"));
+    }
+}

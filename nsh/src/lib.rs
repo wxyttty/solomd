@@ -1,0 +1,1626 @@
+//! SoloMD：单文件极速 Markdown 编辑器。
+//!
+//! 第一版只保留 Typora 式主链路：打开一个 .md、所见即所得编辑、保存、
+//! 最近文件、大纲与字数。AI 写作能力在后续模块接入。
+
+mod ai;
+mod document;
+mod settings;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
+
+use ai::{Action, AiEvent, AiRequest};
+use document::{Document, OutlineItem, Stats};
+use nsh_base::button;
+use nsh_base::editor::{EditorClasses, editor};
+use nsh_base::input;
+use nsh_base::rich_editor::extensions::history;
+use nsh_base::rich_editor::view::{
+    RichEditorChange, RichEditorClasses, RichEditorPastedFiles, RichEditorSelection, rich_editor,
+};
+use nsh_base::theme;
+use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::element::desktop::{MenuItem, current_window, set_application_menu, title_bar};
+use nsh_core::element::set_color_scheme;
+use nsh_core::element::{next_open_files, on_key};
+use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::platform::Appearance;
+use nsh_core::prelude::*;
+use settings::Settings;
+
+static INITIAL_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiState {
+    Idle,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SelectionInfo {
+    from: usize,
+    to: usize,
+    empty: bool,
+    text: String,
+}
+
+/// `main` 在挂载根组件前写入启动参数（Finder 打开或命令行路径）。
+pub fn set_initial_path(path: Option<PathBuf>) {
+    let _ = INITIAL_PATH.set(path);
+}
+
+#[component]
+pub fn App() -> impl IntoElement {
+    let settings = Rc::new(RefCell::new(Settings::load()));
+    set_color_scheme(match settings.borrow().appearance.as_str() {
+        "light" => Appearance::Light,
+        "dark" => Appearance::Dark,
+        _ => Appearance::System,
+    });
+    let initial = INITIAL_PATH.get().cloned().flatten();
+    let (initial_doc, initial_error) = match &initial {
+        Some(path) => match Document::open(path) {
+            Ok(doc) => (doc, None),
+            Err(e) => (Document::new(), Some(e)),
+        },
+        None => (Document::new(), None),
+    };
+    if initial.is_some()
+        && initial_error.is_none()
+        && let Some(path) = &initial
+    {
+        settings.borrow_mut().touch_recent(path);
+        settings.borrow().save();
+    }
+
+    let doc = Rc::new(RefCell::new(initial_doc));
+    let doc_path = signal(doc.borrow().path.clone());
+    let dirty = signal(doc.borrow().dirty);
+    let outline = signal(doc.borrow().outline());
+    let stats = signal(doc.borrow().word_stats());
+    let recent = signal(settings.borrow().recent.clone());
+    let sidebar = signal(settings.borrow().show_sidebar);
+    let focus_mode = signal(settings.borrow().focus_mode);
+    let message = signal(initial_error);
+    let revision = signal(0u64);
+    let width = signal(settings.borrow().reading_width);
+    let source_mode = signal(false);
+    let source_text = signal(SharedString::default());
+    let selection = signal(SelectionInfo {
+        empty: true,
+        ..SelectionInfo::default()
+    });
+    let ai_open = signal(false);
+    let ai_settings_open = signal(false);
+    let ai_state = signal(AiState::Idle);
+    let ai_result = signal(String::new());
+    let ai_error = signal(None::<String>);
+    let ai_action = signal(None::<Action>);
+    let ai_gen = signal(0u64);
+    let ai_provider = signal(settings.borrow().ai.provider.clone());
+    let ai_base_url = signal(settings.borrow().ai.base_url.clone());
+    let ai_model = signal(settings.borrow().ai.model.clone());
+    let ai_key = signal(String::new());
+    let ai_key_saved = signal(false);
+
+    let refresh: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            let doc = doc.borrow();
+            doc_path.set(doc.path.clone());
+            dirty.set(doc.dirty);
+            outline.set(doc.outline());
+            stats.set(doc.word_stats());
+        }
+    });
+
+    let open_doc: Rc<dyn Fn(PathBuf)> = Rc::new({
+        let doc = doc.clone();
+        let settings = settings.clone();
+        let refresh = refresh.clone();
+        move |path: PathBuf| {
+            let result = doc.borrow_mut().open_path(&path);
+            match result {
+                Ok(()) => {
+                    settings.borrow_mut().touch_recent(&path);
+                    settings.borrow().save();
+                    recent.set(settings.borrow().recent.clone());
+                    message.set(None);
+                    revision.update(|r| *r += 1);
+                    refresh();
+                    doc.borrow().session.focus();
+                }
+                Err(e) => message.set(Some(e)),
+            }
+        }
+    });
+
+    let open_dialog: Rc<dyn Fn()> = Rc::new({
+        let open_doc = open_doc.clone();
+        move || {
+            let picked = pick_paths(OpenDialog::files().filter(FileFilter::new(
+                "Markdown",
+                ["md", "markdown", "mdown", "mkd"],
+            )));
+            let open_doc = open_doc.clone();
+            spawn(async move {
+                if let Ok(Some(paths)) = picked.await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    open_doc(path);
+                }
+            });
+        }
+    });
+
+    let save_to: Rc<dyn Fn(PathBuf)> = Rc::new({
+        let doc = doc.clone();
+        let settings = settings.clone();
+        let refresh = refresh.clone();
+        move |path: PathBuf| {
+            let result = doc.borrow_mut().save_as(&path);
+            match result {
+                Ok(()) => {
+                    settings.borrow_mut().touch_recent(&path);
+                    settings.borrow().save();
+                    recent.set(settings.borrow().recent.clone());
+                    message.set(None);
+                    refresh();
+                }
+                Err(e) => message.set(Some(e)),
+            }
+        }
+    });
+
+    let save_as_dialog: Rc<dyn Fn()> = Rc::new({
+        let save_to = save_to.clone();
+        move || {
+            let suggested = doc_path
+                .get_untracked()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .unwrap_or_else(|| "未命名.md".into());
+            let picked = pick_save_path(
+                SaveDialog::new()
+                    .file_name(suggested)
+                    .filter(FileFilter::new("Markdown", ["md", "markdown"])),
+            );
+            let save_to = save_to.clone();
+            spawn(async move {
+                if let Ok(Some(path)) = picked.await {
+                    save_to(path);
+                }
+            });
+        }
+    });
+
+    let save: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        let save_as_dialog = save_as_dialog.clone();
+        move || {
+            let path = doc.borrow().path.clone();
+            match path {
+                Some(_) => {
+                    let result = doc.borrow_mut().save();
+                    match result {
+                        Ok(_) => {
+                            message.set(None);
+                            refresh();
+                        }
+                        Err(e) => message.set(Some(e)),
+                    }
+                }
+                None => save_as_dialog(),
+            }
+        }
+    });
+
+    let new_doc: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || {
+            let result = doc.borrow_mut().reset_text(None, String::new());
+            match result {
+                Ok(()) => {
+                    message.set(None);
+                    refresh();
+                    doc.borrow().session.focus();
+                }
+                Err(e) => message.set(Some(e)),
+            }
+        }
+    });
+
+    let toggle_sidebar: Rc<dyn Fn()> = Rc::new({
+        let settings = settings.clone();
+        move || {
+            let next = !sidebar.get();
+            sidebar.set(next);
+            settings.borrow_mut().show_sidebar = next;
+            settings.borrow().save();
+        }
+    });
+
+    let set_appearance: Rc<dyn Fn(Appearance)> = Rc::new({
+        let settings = settings.clone();
+        move |appearance: Appearance| {
+            set_color_scheme(appearance);
+            let name = match appearance {
+                Appearance::Light => "light",
+                Appearance::Dark => "dark",
+                Appearance::System => "system",
+            };
+            settings.borrow_mut().appearance = name.to_string();
+            settings.borrow().save();
+        }
+    });
+
+    let set_width: Rc<dyn Fn(f32)> = Rc::new({
+        let settings = settings.clone();
+        move |value: f32| {
+            width.set(value);
+            settings.borrow_mut().reading_width = value;
+            settings.borrow().save();
+        }
+    });
+
+    let toggle_focus: Rc<dyn Fn()> = Rc::new({
+        let settings = settings.clone();
+        move || {
+            let next = !focus_mode.get();
+            focus_mode.set(next);
+            settings.borrow_mut().focus_mode = next;
+            settings.borrow().save();
+        }
+    });
+
+    let toggle_source: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || {
+            if source_mode.get() {
+                let result = doc.borrow_mut().end_source();
+                match result {
+                    Ok(()) => {
+                        source_mode.set(false);
+                        message.set(None);
+                        refresh();
+                        doc.borrow().session.focus();
+                    }
+                    Err(e) => message.set(Some(e)),
+                }
+            } else {
+                let result = doc.borrow_mut().begin_source();
+                match result {
+                    Ok(text) => {
+                        source_text.set(text.into());
+                        source_mode.set(true);
+                        message.set(None);
+                    }
+                    Err(e) => message.set(Some(e)),
+                }
+            }
+        }
+    });
+
+    let open_ai: Rc<dyn Fn()> = Rc::new({
+        let settings = settings.clone();
+        move || {
+            let saved = ai::has_key(&settings.borrow().ai.provider);
+            ai_key_saved.set(saved);
+            ai_settings_open.set(!saved);
+            ai_open.set(true);
+        }
+    });
+
+    let start_ai: Rc<dyn Fn(Action)> = Rc::new({
+        let doc = doc.clone();
+        let settings = settings.clone();
+        move |action: Action| {
+            let sel = selection.get();
+            let text = if action == Action::Continue {
+                let pos = if sel.empty { sel.from } else { sel.to };
+                let context = doc.borrow().text_before(pos, 4000);
+                if context.trim().is_empty() {
+                    ai_error.set(Some("光标前还没有内容".into()));
+                    ai_state.set(AiState::Failed);
+                    return;
+                }
+                context
+            } else if !sel.empty && !sel.text.trim().is_empty() {
+                sel.text.clone()
+            } else {
+                ai_error.set(Some("先选中一段文字".into()));
+                ai_state.set(AiState::Failed);
+                return;
+            };
+            let config = settings.borrow().ai.clone();
+            if !ai::has_key(&config.provider) {
+                ai_error.set(Some(format!("先填写 {} 的 API key", config.provider)));
+                ai_state.set(AiState::Failed);
+                ai_settings_open.set(true);
+                ai_open.set(true);
+                return;
+            }
+            ai_result.set(String::new());
+            ai_error.set(None);
+            ai_action.set(Some(action));
+            ai_state.set(AiState::Running);
+            ai_open.set(true);
+            ai_settings_open.set(false);
+            ai_gen.update(|g| *g += 1);
+            let generation = ai_gen.get_untracked();
+            let rx = ai::start(
+                config,
+                AiRequest {
+                    action,
+                    selection: text,
+                },
+            );
+            spawn(async move {
+                loop {
+                    if ai_gen.get_untracked() != generation {
+                        break;
+                    }
+                    match rx.try_recv() {
+                        Ok(AiEvent::Delta(delta)) => ai_result.update(|r| r.push_str(&delta)),
+                        Ok(AiEvent::Done) => {
+                            ai_state.set(AiState::Done);
+                            break;
+                        }
+                        Ok(AiEvent::Failed(e)) => {
+                            ai_error.set(Some(e));
+                            ai_state.set(AiState::Failed);
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => timer(Duration::from_millis(30)).await,
+                        Err(TryRecvError::Disconnected) => {
+                            if ai_state.get_untracked() == AiState::Running {
+                                ai_error.set(Some("AI 连接中断".into()));
+                                ai_state.set(AiState::Failed);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let apply_ai: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || {
+            let text = ai_result.get();
+            if text.trim().is_empty() {
+                return;
+            }
+            let sel = selection.get();
+            let result = doc.borrow_mut().replace_selection(sel.from, sel.to, &text);
+            match result {
+                Ok(()) => {
+                    ai_open.set(false);
+                    refresh();
+                    doc.borrow().session.focus();
+                }
+                Err(e) => message.set(Some(e)),
+            }
+        }
+    });
+
+    let copy_ai: Rc<dyn Fn()> = Rc::new({
+        move || {
+            let text = ai_result.get();
+            if !text.is_empty() {
+                spawn(async move {
+                    let _ = set_clipboard(text).await;
+                });
+            }
+        }
+    });
+
+    let stop_ai: Rc<dyn Fn()> = Rc::new({
+        move || {
+            ai_gen.update(|g| *g += 1);
+            ai_state.set(AiState::Idle);
+        }
+    });
+
+    let close_ai: Rc<dyn Fn()> = Rc::new({
+        move || {
+            ai_open.set(false);
+            ai_settings_open.set(false);
+            ai_state.set(AiState::Idle);
+        }
+    });
+
+    let save_ai_settings: Rc<dyn Fn()> = Rc::new({
+        let settings = settings.clone();
+        move || {
+            let provider = ai_provider.get_untracked();
+            let base_url = ai_base_url
+                .get_untracked()
+                .trim_end_matches('/')
+                .to_string();
+            let model = ai_model.get_untracked();
+            let key = ai_key.get_untracked();
+            let mut settings = settings.borrow_mut();
+            settings.ai.provider = provider.clone();
+            settings.ai.base_url = base_url;
+            settings.ai.model = model;
+            if !key.trim().is_empty() {
+                match ai::save_key(&provider, key.trim()) {
+                    Ok(()) => {
+                        ai_key.set(String::new());
+                        ai_key_saved.set(true);
+                    }
+                    Err(e) => {
+                        message.set(Some(e));
+                        return;
+                    }
+                }
+            }
+            settings.save();
+            drop(settings);
+            ai_key_saved.set(ai::has_key(&provider));
+            ai_settings_open.set(false);
+            message.set(None);
+        }
+    });
+
+    let undo: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            let command = nsh_base::rich_editor::commands::command(history::undo);
+            doc.borrow().session.run(&command);
+        }
+    });
+    let redo: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            let command = nsh_base::rich_editor::commands::command(history::redo);
+            doc.borrow().session.run(&command);
+        }
+    });
+    let select_all: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            let command = nsh_base::rich_editor::commands::command(
+                nsh_base::rich_editor::commands::base::select_all,
+            );
+            doc.borrow().session.run(&command);
+        }
+    });
+
+    // 标题栏：隐藏系统标题栏，保留红绿灯；文件名 + 状态 + 操作。
+    let mut attributes = WindowAttributes::default();
+    let mut title_bar_options = TitleBarOptions::default();
+    title_bar_options.style = TitleBarStyle::Hidden;
+    title_bar_options.height = Some(px(44.0));
+    attributes.title_bar = Some(title_bar_options);
+    attributes.close_on_press = Some(false);
+    current_window().set(attributes);
+
+    // 关窗时先落盘：有路径就保存；未命名且有改动则弹保存对话框并留在窗口。
+    {
+        let doc = doc.clone();
+        let save_as = save_as_dialog.clone();
+        let window = current_window();
+        let close_window = window.clone();
+        window.on_close_press(move |_| {
+            let (dirty, has_path) = {
+                let doc = doc.borrow();
+                (doc.dirty, doc.path.is_some())
+            };
+            if !dirty {
+                close_window.close();
+                return;
+            }
+            if has_path {
+                let result = doc.borrow_mut().save();
+                match result {
+                    Ok(_) => close_window.close(),
+                    Err(e) => message.set(Some(e)),
+                }
+                return;
+            }
+            message.set(Some("未命名文档还有未保存内容，请先保存".into()));
+            save_as();
+        });
+    }
+
+    // 文件菜单与快捷键。
+    {
+        let open_dialog = open_dialog.clone();
+        let save = save.clone();
+        let save_as_dialog = save_as_dialog.clone();
+        let new_doc = new_doc.clone();
+        let toggle_sidebar = toggle_sidebar.clone();
+        let toggle_source = toggle_source.clone();
+        let undo = undo.clone();
+        let redo = redo.clone();
+        let select_all = select_all.clone();
+        let set_appearance = set_appearance.clone();
+        let set_width = set_width.clone();
+        let toggle_focus = toggle_focus.clone();
+        set_application_menu(Some(vec![
+            MenuItem::submenu(
+                "文件",
+                vec![
+                    MenuItem::new("新建")
+                        .shortcut("mod+n")
+                        .on_select(move || new_doc()),
+                    MenuItem::new("打开…")
+                        .shortcut("mod+o")
+                        .on_select(move || open_dialog()),
+                    MenuItem::separator(),
+                    MenuItem::new("保存")
+                        .shortcut("mod+s")
+                        .on_select(move || save()),
+                    MenuItem::new("另存为…")
+                        .shortcut("mod+shift+s")
+                        .on_select(move || save_as_dialog()),
+                    MenuItem::separator(),
+                    MenuItem::role(MenuRole::Quit),
+                ],
+            ),
+            MenuItem::submenu(
+                "编辑",
+                vec![
+                    MenuItem::new("撤销")
+                        .shortcut("mod+z")
+                        .on_select(move || undo()),
+                    MenuItem::new("重做")
+                        .shortcut("mod+shift+z")
+                        .on_select(move || redo()),
+                    MenuItem::separator(),
+                    MenuItem::role(MenuRole::Cut),
+                    MenuItem::role(MenuRole::Copy),
+                    MenuItem::role(MenuRole::Paste),
+                    MenuItem::new("全选")
+                        .shortcut("mod+a")
+                        .on_select(move || select_all()),
+                ],
+            ),
+            MenuItem::submenu(
+                "查看",
+                vec![
+                    MenuItem::new("大纲与最近")
+                        .shortcut("mod+shift+1")
+                        .on_select(move || toggle_sidebar()),
+                    MenuItem::new("源码模式")
+                        .shortcut("mod+/")
+                        .on_select(move || toggle_source()),
+                    MenuItem::new("专注模式")
+                        .checked(focus_mode.get())
+                        .on_select(move || toggle_focus()),
+                    MenuItem::separator(),
+                    MenuItem::submenu(
+                        "阅读宽度",
+                        vec![
+                            MenuItem::new("窄 · 620").on_select({
+                                let set_width = set_width.clone();
+                                move || set_width(620.0)
+                            }),
+                            MenuItem::new("标准 · 760").on_select({
+                                let set_width = set_width.clone();
+                                move || set_width(760.0)
+                            }),
+                            MenuItem::new("宽 · 920").on_select({
+                                let set_width = set_width.clone();
+                                move || set_width(920.0)
+                            }),
+                        ],
+                    ),
+                    MenuItem::submenu(
+                        "外观",
+                        vec![
+                            MenuItem::new("跟随系统").on_select({
+                                let set_appearance = set_appearance.clone();
+                                move || set_appearance(Appearance::System)
+                            }),
+                            MenuItem::new("浅色").on_select({
+                                let set_appearance = set_appearance.clone();
+                                move || set_appearance(Appearance::Light)
+                            }),
+                            MenuItem::new("深色").on_select({
+                                let set_appearance = set_appearance.clone();
+                                move || set_appearance(Appearance::Dark)
+                            }),
+                        ],
+                    ),
+                    MenuItem::separator(),
+                    MenuItem::role(MenuRole::ToggleFullScreen),
+                ],
+            ),
+        ]));
+    }
+
+    on_key("mod+o", {
+        let open_dialog = open_dialog.clone();
+        move |_| open_dialog()
+    });
+    on_key("mod+s", {
+        let save = save.clone();
+        move |_| save()
+    });
+    on_key("mod+n", {
+        let new_doc = new_doc.clone();
+        move |_| new_doc()
+    });
+    on_key("mod+shift+1", {
+        let toggle_sidebar = toggle_sidebar.clone();
+        move |_| toggle_sidebar()
+    });
+    on_key("mod+/", {
+        let toggle_source = toggle_source.clone();
+        move |_| toggle_source()
+    });
+
+    // Finder / Open With / 双击 md：应用已启动时继续接收系统投递的文件。
+    {
+        let open_doc = open_doc.clone();
+        spawn(async move {
+            loop {
+                let files = next_open_files().await;
+                for path in files {
+                    open_doc(path);
+                }
+            }
+        });
+    }
+
+    let on_change: Rc<dyn Fn(&RichEditorChange)> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move |_: &RichEditorChange| {
+            doc.borrow_mut().dirty = true;
+            dirty.set(true);
+            revision.update(|r| *r += 1);
+            refresh();
+            let seq = revision.get_untracked();
+            let doc = doc.clone();
+            set_timeout(Duration::from_millis(800), move || {
+                if revision.get_untracked() != seq {
+                    return;
+                }
+                let mut doc = doc.borrow_mut();
+                if doc.path.is_some() {
+                    match doc.save() {
+                        Ok(_) => dirty.set(false),
+                        Err(e) => message.set(Some(e)),
+                    }
+                }
+            });
+        }
+    });
+
+    let on_source_change: Rc<dyn Fn(&SharedString)> = Rc::new({
+        let doc = doc.clone();
+        move |value: &SharedString| {
+            doc.borrow_mut().set_source(value.to_string());
+            dirty.set(true);
+            revision.update(|r| *r += 1);
+            let seq = revision.get_untracked();
+            let doc = doc.clone();
+            set_timeout(Duration::from_millis(800), move || {
+                if revision.get_untracked() != seq {
+                    return;
+                }
+                let mut doc = doc.borrow_mut();
+                if doc.path.is_some() {
+                    match doc.save() {
+                        Ok(_) => dirty.set(false),
+                        Err(e) => message.set(Some(e)),
+                    }
+                }
+            });
+        }
+    });
+
+    view()
+        .size_full()
+        .relative()
+        .flex_col()
+        .bg(move || theme().background)
+        .text_color(move || theme().foreground)
+        .child(
+            view()
+                .h(px(44.0))
+                .flex_row()
+                .items_center()
+                .window_drag(true)
+                .pl(move || title_bar().left + px(14.0))
+                .pr(px(12.0))
+                .border_b(px(1.0))
+                .border_color(move || theme().border)
+                .child(
+                    text(move || {
+                        let name = doc_path
+                            .get()
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                            .unwrap_or_else(|| "未命名".into());
+                        if dirty.get() {
+                            format!("• {name}")
+                        } else {
+                            name
+                        }
+                    })
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex_1(),
+                )
+                .child(bar_button("最近", move || toggle_sidebar()))
+                .child(bar_button("打开", {
+                    let open_dialog = open_dialog.clone();
+                    move || open_dialog()
+                }))
+                .child(bar_button("保存", {
+                    let save = save.clone();
+                    move || save()
+                }))
+                .child(bar_button("AI", {
+                    let open_ai = open_ai.clone();
+                    move || open_ai()
+                }))
+                .child(dynamic({
+                    let toggle_source = toggle_source.clone();
+                    move || {
+                        let label: SharedString = if source_mode.get() {
+                            "富文本".into()
+                        } else {
+                            "源码".into()
+                        };
+                        let toggle = toggle_source.clone();
+                        bar_button(label, move || toggle()).into_element()
+                    }
+                })),
+        )
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                .overflow_hidden()
+                .when(sidebar.get(), |el| {
+                    el.child(sidebar_view(
+                        outline,
+                        recent,
+                        doc_path,
+                        open_doc.clone(),
+                        doc.clone(),
+                    ))
+                })
+                .child(
+                    view()
+                        .flex_1()
+                        .h_full()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .h_full()
+                                .w_full()
+                                .max_w(move || px(width.get()))
+                                .child(dynamic({
+                                    let session = doc.borrow().session.clone();
+                                    let on_change = on_change.clone();
+                                    let on_source_change = on_source_change.clone();
+                                    let open_ai = open_ai.clone();
+                                    let doc_for_selection = doc.clone();
+                                    let refresh_for_drop = refresh.clone();
+                                    let message_for_drop = message;
+                                    move || {
+                                        let focus = focus_mode.get();
+                                        if source_mode.get() {
+                                            let cb = on_source_change.clone();
+                                            editor()
+                                                .value(move || Some(source_text.get()))
+                                                .language("markdown")
+                                                .line_numbers(false)
+                                                .soft_wrap(true)
+                                                .font_size(px(15.0))
+                                                .line_height(px(24.0))
+                                                .size_full()
+                                                .test_id("source-editor")
+                                                .auto_focus(true)
+                                                .classes(source_editor_classes())
+                                                .on_change(move |value: &SharedString| cb(value))
+                                                .into_element()
+                                        } else {
+                                            let cb = on_change.clone();
+                                            let open = open_ai.clone();
+                                            let doc_for_selection = doc_for_selection.clone();
+                                            let drop_doc = doc_for_selection.clone();
+                                            let drop_refresh = refresh_for_drop.clone();
+                                            let drop_message = message_for_drop;
+                                            let paste_doc = doc_for_selection.clone();
+                                            let paste_refresh = refresh_for_drop.clone();
+                                            let paste_message = message_for_drop;
+                                            rich_editor()
+                                                .editor(session.clone())
+                                                .size_full()
+                                                .test_id("editor")
+                                                .auto_focus(true)
+                                                .focus_mode(Some("deepest".into()))
+                                                .classes(editor_classes(focus))
+                                                .placeholder("开始写作，或按 ⌘O 打开 Markdown 文件")
+                                                .on_change(move |change: &RichEditorChange| {
+                                                    cb(change)
+                                                })
+                                                .on_file_drop({
+                                                    let doc = drop_doc.clone();
+                                                    let refresh = drop_refresh.clone();
+                                                    let message = drop_message;
+                                                    move |event: &FileDropEvent| {
+                                                        let paths: Vec<PathBuf> = event
+                                                            .uris
+                                                            .iter()
+                                                            .filter_map(|uri| {
+                                                                uri.strip_prefix("file://")
+                                                                    .map(percent_decode)
+                                                            })
+                                                            .map(PathBuf::from)
+                                                            .collect();
+                                                        insert_images(
+                                                            &doc, &refresh, &message, paths,
+                                                        );
+                                                    }
+                                                })
+                                                .on_paste_files({
+                                                    let doc = paste_doc.clone();
+                                                    let refresh = paste_refresh.clone();
+                                                    let message = paste_message;
+                                                    move |paste: &RichEditorPastedFiles| {
+                                                        let dir = doc.borrow().assets_dir();
+                                                        let mut errors = Vec::new();
+                                                        for file in &paste.files {
+                                                            match save_image_file(
+                                                                &dir, &file.name, &file.mime,
+                                                                &file.data,
+                                                            ) {
+                                                                Ok(path) => {
+                                                                    let alt = Path::new(&file.name)
+                                                                        .file_stem()
+                                                                        .and_then(|s| s.to_str())
+                                                                        .unwrap_or("图片");
+                                                                    if let Err(e) = doc
+                                                                        .borrow_mut()
+                                                                        .insert_image(
+                                                                            &path.to_string_lossy(),
+                                                                            alt,
+                                                                        )
+                                                                    {
+                                                                        errors.push(e);
+                                                                    }
+                                                                }
+                                                                Err(e) => errors.push(e),
+                                                            }
+                                                        }
+                                                        let uris: Vec<PathBuf> = paste
+                                                            .uris
+                                                            .iter()
+                                                            .filter_map(|uri| file_uri_to_path(uri))
+                                                            .collect();
+                                                        if !uris.is_empty() {
+                                                            insert_images(
+                                                                &doc, &refresh, &message, uris,
+                                                            );
+                                                        } else {
+                                                            if !errors.is_empty() {
+                                                                message
+                                                                    .set(Some(errors.join("；")));
+                                                            }
+                                                            refresh();
+                                                        }
+                                                    }
+                                                })
+                                                .on_selection_change(
+                                                    move |sel: &RichEditorSelection| {
+                                                        let state = doc_for_selection
+                                                            .borrow()
+                                                            .session
+                                                            .state();
+                                                        let from = sel.from as usize;
+                                                        let to = sel.to as usize;
+                                                        let text = if sel.empty {
+                                                            String::new()
+                                                        } else {
+                                                            state.doc().text_between(
+                                                                from,
+                                                                to,
+                                                                Some("\n"),
+                                                                Some("\n"),
+                                                            )
+                                                        };
+                                                        selection.set(SelectionInfo {
+                                                            from,
+                                                            to,
+                                                            empty: sel.empty,
+                                                            text,
+                                                        });
+                                                    },
+                                                )
+                                                .bubble_menu(dynamic(move || {
+                                                    if selection.get().empty {
+                                                        return view().into_element();
+                                                    }
+                                                    let open = open.clone();
+                                                    view()
+                                                        .px(px(6.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(move || theme().popover)
+                                                        .border(px(1.0))
+                                                        .border_color(move || theme().border)
+                                                        .shadow_sm()
+                                                        .child(bar_button("AI 写作", move || {
+                                                            open()
+                                                        }))
+                                                        .into_element()
+                                                }))
+                                                .into_element()
+                                        }
+                                    }
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .h(px(28.0))
+                .px(px(14.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .border_t(px(1.0))
+                .border_color(move || theme().border)
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground)
+                .child(text(move || {
+                    message.get().unwrap_or_else(|| {
+                        doc_path.get().map(|p| display_path(&p)).unwrap_or_default()
+                    })
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(text(move || status_text(stats.get()))),
+                ),
+        )
+        .child(dynamic(move || {
+            if !ai_open.get() {
+                return view().into_element();
+            }
+
+            let header = view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(move || {
+                        if ai_settings_open.get() {
+                            "AI 设置".to_string()
+                        } else {
+                            match ai_action.get() {
+                                Some(action) => format!("AI 写作 · {}", action.label()),
+                                None => "AI 写作".to_string(),
+                            }
+                        }
+                    })
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(bar_button("关闭", {
+                    let close = close_ai.clone();
+                    move || close()
+                }));
+
+            let settings_form = view()
+                .flex_col()
+                .gap(px(8.0))
+                .child(field_row(
+                    "供应商",
+                    input()
+                        .value(move || ai_provider.get())
+                        .placeholder("DeepSeek / OpenAI / Ollama")
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .border(px(1.0))
+                        .border_color(move || theme().input)
+                        .bg(move || theme().background)
+                        .on_change(move |value: &str| ai_provider.set(value.to_string())),
+                ))
+                .child(field_row(
+                    "Base URL",
+                    input()
+                        .value(move || ai_base_url.get())
+                        .placeholder("https://api.deepseek.com/v1")
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .border(px(1.0))
+                        .border_color(move || theme().input)
+                        .bg(move || theme().background)
+                        .on_change(move |value: &str| ai_base_url.set(value.to_string())),
+                ))
+                .child(field_row(
+                    "模型",
+                    input()
+                        .value(move || ai_model.get())
+                        .placeholder("deepseek-chat")
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .border(px(1.0))
+                        .border_color(move || theme().input)
+                        .bg(move || theme().background)
+                        .on_change(move |value: &str| ai_model.set(value.to_string())),
+                ))
+                .child(field_row(
+                    "API Key",
+                    input()
+                        .masked(true)
+                        .value(move || ai_key.get())
+                        .placeholder(if ai_key_saved.get() {
+                            "已保存，留空则不修改"
+                        } else {
+                            "粘贴 API key"
+                        })
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .border(px(1.0))
+                        .border_color(move || theme().input)
+                        .bg(move || theme().background)
+                        .on_change(move |value: &str| ai_key.set(value.to_string())),
+                ))
+                .child(
+                    text(move || {
+                        if ai_key_saved.get() {
+                            "Key 存在系统钥匙串；设置文件里不保存密钥。"
+                        } else {
+                            "Key 尚未设置；保存后写入系统钥匙串。"
+                        }
+                    })
+                    .text_size(px(11.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(bar_button("取消", {
+                            let ai_settings_open = ai_settings_open;
+                            move || ai_settings_open.set(false)
+                        }))
+                        .child(bar_button("保存", {
+                            let save = save_ai_settings.clone();
+                            move || save()
+                        })),
+                );
+
+            let chips = Action::ALL.into_iter().map(|action| {
+                let start = start_ai.clone();
+                view()
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(14.0))
+                    .bg(move || {
+                        if ai_action.get() == Some(action) {
+                            theme().primary
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .on_press(move || start(action))
+                    .child(
+                        text(action.label())
+                            .text_size(px(12.0))
+                            .text_color(move || {
+                                if ai_action.get() == Some(action) {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().secondary_foreground
+                                }
+                            }),
+                    )
+            });
+
+            let preview = scroll().max_h(px(250.0)).child(
+                text(move || {
+                    let result = ai_result.get();
+                    if result.is_empty() {
+                        if ai_state.get() == AiState::Running {
+                            "生成中…".to_string()
+                        } else {
+                            "选中文字后选择动作；续写会把光标前的内容作为上下文。".to_string()
+                        }
+                    } else {
+                        result
+                    }
+                })
+                .text_size(px(14.0))
+                .line_height(px(23.0)),
+            );
+
+            let footer = view()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .when(ai_state.get() == AiState::Running, |el| {
+                    el.child(bar_button("停止", {
+                        let stop = stop_ai.clone();
+                        move || stop()
+                    }))
+                })
+                .when(ai_state.get() == AiState::Done, |el| {
+                    el.child(bar_button("复制", {
+                        let copy = copy_ai.clone();
+                        move || copy()
+                    }))
+                    .child(bar_button(
+                        if selection.get().empty {
+                            "插入"
+                        } else {
+                            "替换"
+                        },
+                        {
+                            let apply = apply_ai.clone();
+                            move || apply()
+                        },
+                    ))
+                })
+                .when(ai_state.get() == AiState::Failed, |el| {
+                    el.child(bar_button("重试", {
+                        let start = start_ai.clone();
+                        let action = ai_action.get().unwrap_or(Action::Polish);
+                        move || start(action)
+                    }))
+                })
+                .child(bar_button("关闭", {
+                    let close = close_ai.clone();
+                    move || close()
+                }));
+
+            let body = if ai_settings_open.get() {
+                settings_form.into_element()
+            } else {
+                view()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(view().flex_row().flex_wrap().gap(px(6.0)).child(chips))
+                    .when(ai_error.get().is_some(), |el| {
+                        el.child(
+                            text(move || ai_error.get().unwrap_or_default())
+                                .text_size(px(12.0))
+                                .text_color(move || theme().destructive),
+                        )
+                    })
+                    .child(preview)
+                    .child(footer)
+                    .into_element()
+            };
+
+            view()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(34.0))
+                .px(px(16.0))
+                .flex_row()
+                .justify_center()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(700.0))
+                        .max_h(px(520.0))
+                        .flex_col()
+                        .gap(px(10.0))
+                        .p(px(14.0))
+                        .rounded(px(12.0))
+                        .bg(move || theme().popover)
+                        .border(px(1.0))
+                        .border_color(move || theme().border)
+                        .shadow_lg()
+                        .child(header)
+                        .child(body),
+                )
+                .into_element()
+        }))
+}
+
+fn insert_images(
+    doc: &Rc<RefCell<Document>>,
+    refresh: &Rc<dyn Fn()>,
+    message: &Signal<Option<String>>,
+    paths: Vec<PathBuf>,
+) {
+    let dir = doc.borrow().assets_dir();
+    let mut errors = Vec::new();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if !is_image_extension(&ext) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "image.png".into());
+        match fs::read(&path) {
+            Ok(data) => match save_image_file(&dir, &name, mime_for_extension(&ext), &data) {
+                Ok(saved) => {
+                    let alt = Path::new(&name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("图片");
+                    if let Err(e) = doc.borrow_mut().insert_image(&saved.to_string_lossy(), alt) {
+                        errors.push(e);
+                    }
+                }
+                Err(e) => errors.push(e),
+            },
+            Err(e) => errors.push(format!("读取 {} 失败：{e}", path.display())),
+        }
+    }
+    if !errors.is_empty() {
+        message.set(Some(errors.join("；")));
+    }
+    refresh();
+}
+
+fn save_image_file(dir: &Path, name: &str, mime: &str, data: &[u8]) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("创建图片目录失败：{e}"))?;
+    let original = Path::new(name);
+    let extension = original
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .or_else(|| extension_for_mime(mime))
+        .unwrap_or_else(|| "png".into());
+    let stem: String = original
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image")
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() {
+        "image".to_string()
+    } else {
+        stem
+    };
+    let mut path = dir.join(format!("{stem}.{extension}"));
+    let mut counter = 1;
+    while path.exists() {
+        path = dir.join(format!("{stem}-{counter}.{extension}"));
+        counter += 1;
+    }
+    fs::write(&path, data).map_err(|e| format!("保存图片 {} 失败：{e}", path.display()))?;
+    Ok(path)
+}
+
+fn is_image_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "heic" | "avif"
+    )
+}
+
+fn extension_for_mime(mime: &str) -> Option<String> {
+    let ext = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        "image/heic" => "heic",
+        "image/avif" => "avif",
+        _ => return None,
+    };
+    Some(ext.to_string())
+}
+
+fn mime_for_extension(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "avif" => "image/avif",
+        _ => "image/png",
+    }
+}
+
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    Some(PathBuf::from(percent_decode(rest)))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(value) = u8::from_str_radix(&input[i + 1..i + 3], 16)
+        {
+            out.push(value);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn field_row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            text(label)
+                .w(px(74.0))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(view().flex_1().child(field))
+}
+
+fn bar_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> impl IntoElement {
+    let label: SharedString = label.into();
+    view().window_drag(false).child(
+        button()
+            .px(px(9.0))
+            .py(px(4.0))
+            .mr(px(2.0))
+            .rounded(px(5.0))
+            .hover(|s| s.bg(move || theme().accent))
+            .on_press(on_press)
+            .child(
+                text(label)
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+            ),
+    )
+}
+
+fn sidebar_view(
+    outline: Signal<Vec<OutlineItem>>,
+    recent: Signal<Vec<String>>,
+    doc_path: Signal<Option<PathBuf>>,
+    open_doc: Rc<dyn Fn(PathBuf)>,
+    document: Rc<RefCell<Document>>,
+) -> impl IntoElement {
+    let doc = doc_path;
+    let outline_rows = move || {
+        outline
+            .get()
+            .into_iter()
+            .map(|item| {
+                let indent = px(6.0 + f32::from(item.level.saturating_sub(1)) * 12.0);
+                let text_value = item.text.clone();
+                let pos = item.pos;
+                let document = document.clone();
+                view()
+                    .pl(indent)
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(move || theme().accent))
+                    .on_press(move || document.borrow().goto(pos))
+                    .child(
+                        text(text_value)
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
+                    )
+            })
+            .collect::<Vec<_>>()
+    };
+    let recent_rows = move || {
+        let current = doc.get();
+        recent
+            .get()
+            .into_iter()
+            .take(10)
+            .map(|p| {
+                let path = PathBuf::from(&p);
+                let active = current.as_ref() == Some(&path);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.clone());
+                let parent = path
+                    .parent()
+                    .map(|d| d.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let open = open_doc.clone();
+                view()
+                    .py(px(5.0))
+                    .px(px(8.0))
+                    .rounded(px(4.0))
+                    .bg(move || if active { theme().accent } else { theme().card })
+                    .hover(|s| s.bg(move || theme().accent))
+                    .on_press({
+                        let path = path.clone();
+                        move || open(path.clone())
+                    })
+                    .child(
+                        view()
+                            .flex_col()
+                            .child(
+                                text(name)
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(parent)
+                                    .text_size(px(10.0))
+                                    .text_color(move || theme().muted_foreground)
+                                    .text_overflow(nsh_core::EllipsizeMode::Middle),
+                            ),
+                    )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    view()
+        .w(px(236.0))
+        .h_full()
+        .flex_col()
+        .border_r(px(1.0))
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .p(px(10.0))
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(section_label("最近"))
+                            .child(recent_rows()),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(section_label("大纲"))
+                            .child(outline_rows()),
+                    ),
+            ),
+        )
+}
+
+fn section_label(label: &'static str) -> impl IntoElement {
+    text(label)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || theme().muted_foreground)
+        .px(px(8.0))
+        .py(px(3.0))
+}
+
+fn status_text(stats: Stats) -> String {
+    if stats.words == 0 {
+        return String::new();
+    }
+    format!(
+        "{} 字 · {} 字符 · 约 {} 分钟",
+        stats.words, stats.chars, stats.minutes
+    )
+}
+
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().to_string()
+}
+
+fn source_editor_classes() -> EditorClasses {
+    let mut classes = EditorClasses::default();
+    classes.content = Some("px-10 py-10".into());
+    classes
+}
+
+fn editor_classes(focus: bool) -> RichEditorClasses {
+    let mut classes = RichEditorClasses::default();
+    let dim = if focus { " opacity-40" } else { "" };
+    classes.content = Some("px-10 py-10".into());
+    classes.placeholder = Some("text-muted-foreground".into());
+    classes.focused_node = Some("opacity-100".into());
+    let mut nodes = BTreeMap::new();
+    nodes.insert("paragraph".into(), format!("text-base leading-7 my-3{dim}"));
+    nodes.insert(
+        "heading[level=1]".into(),
+        format!("text-3xl font-bold leading-tight mt-8 mb-4{dim}"),
+    );
+    nodes.insert(
+        "heading[level=2]".into(),
+        format!("text-2xl font-semibold leading-tight mt-7 mb-3{dim}"),
+    );
+    nodes.insert(
+        "heading[level=3]".into(),
+        format!("text-xl font-semibold leading-snug mt-6 mb-2{dim}"),
+    );
+    nodes.insert(
+        "heading[level=4]".into(),
+        format!("text-lg font-semibold leading-snug mt-5 mb-2{dim}"),
+    );
+    nodes.insert(
+        "heading[level=5]".into(),
+        format!("text-base font-semibold leading-snug mt-4 mb-1{dim}"),
+    );
+    nodes.insert(
+        "heading[level=6]".into(),
+        format!("text-sm font-semibold leading-snug mt-4 mb-1{dim}"),
+    );
+    nodes.insert(
+        "blockquote".into(),
+        format!("border-l-2 border-border pl-4 text-muted-foreground my-4{dim}"),
+    );
+    nodes.insert("bulletList".into(), format!("pl-6 my-2{dim}"));
+    nodes.insert("orderedList".into(), format!("pl-6 my-2{dim}"));
+    nodes.insert("listItem".into(), format!("my-1{dim}"));
+    nodes.insert(
+        "codeBlock".into(),
+        format!("font-mono text-sm bg-muted rounded-md p-4 my-4{dim}"),
+    );
+    nodes.insert("horizontalRule".into(), format!("my-6{dim}"));
+    nodes.insert("image".into(), format!("my-4 rounded-md{dim}"));
+    nodes.insert("table".into(), format!("my-4 w-full border-collapse{dim}"));
+    nodes.insert("tableRow".into(), "border-b border-border".into());
+    nodes.insert("tableCell".into(), "border border-border px-3 py-2".into());
+    nodes.insert(
+        "tableHeader".into(),
+        "border border-border px-3 py-2 bg-muted font-semibold".into(),
+    );
+    classes.nodes = Some(nodes);
+
+    let mut marks = BTreeMap::new();
+    marks.insert("bold".into(), "font-bold".into());
+    marks.insert("italic".into(), "italic".into());
+    marks.insert("strike".into(), "line-through".into());
+    marks.insert(
+        "code".into(),
+        "font-mono text-sm bg-muted px-1 rounded".into(),
+    );
+    marks.insert("link".into(), "text-primary underline".into());
+    marks.insert("highlight".into(), "bg-accent".into());
+    classes.marks = Some(marks);
+    classes
+}

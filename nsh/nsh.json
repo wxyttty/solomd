@@ -1,0 +1,24 @@
+{
+  "name": "SoloMD",
+  "id": "app.solomd.editor",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": ">=0.7.2, <0.8",
+  "rust": ".",
+  "root": "App",
+  "appearance": "system",
+  "theme": "theme.json",
+  "icon": "assets/icon.png",
+  "singleInstance": true,
+  "features": ["rich-editor", "editor", "highlight", "shader"],
+  "window": {
+    "defaultSize": { "width": 1100, "height": 760 },
+    "titleBar": { "style": "hidden" }
+  },
+  "fileTypes": [
+    {
+      "name": "Markdown",
+      "extensions": ["md", "markdown", "mdown", "mkd"]
+    }
+  ]
+}
