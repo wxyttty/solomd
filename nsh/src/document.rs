@@ -297,6 +297,37 @@ impl Document {
         Ok(())
     }
 
+    /// 修复中文括号紧贴 `**` 导致 CommonMark 不识别加粗的写法：
+    /// `**（重点）**` → `（**重点**）`，返回修复处数。
+    pub fn repair_cjk_emphasis(&mut self) -> Result<usize, String> {
+        let source = self.current_markdown()?;
+        // 未解析的 `**` 在序列化时会被转义成 `\*\*`；两种写法都要认。
+        let escaped =
+            regex::Regex::new(r"\\\*\\\*([（「『【《〈“‘])([^*\n]+?)([）」』】》〉”’])\\\*\\\*")
+                .map_err(|e| format!("正则编译失败：{e}"))?;
+        let raw = regex::Regex::new(r"\*\*([（「『【《〈“‘])([^*\n]+?)([）」』】》〉”’])\*\*")
+            .map_err(|e| format!("正则编译失败：{e}"))?;
+        let mut fixed = source.clone();
+        let mut count = 0;
+        let replaced = escaped.replace_all(&fixed, "$1**$2**$3").into_owned();
+        if replaced != fixed {
+            count += escaped.find_iter(&fixed).count();
+            fixed = replaced;
+        }
+        let replaced = raw.replace_all(&fixed, "$1**$2**$3").into_owned();
+        if replaced != fixed {
+            count += raw.find_iter(&fixed).count();
+            fixed = replaced;
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let path = self.path.clone();
+        self.apply_text(path, fixed)?;
+        self.dirty = true;
+        Ok(count)
+    }
+
     /// 纯文本替换 `from..to`；查找替换用，避免把替换词当 Markdown 解析。
     pub fn replace_plain(&mut self, from: usize, to: usize, text: &str) -> Result<(), String> {
         let state = self.session.state();
@@ -624,5 +655,16 @@ mod tests {
         let saved = doc.current_markdown().unwrap();
         assert!(saved.contains("# 你好"));
         assert!(saved.contains("世界"));
+    }
+
+    #[test]
+    fn repairs_cjk_emphasis_next_to_brackets() {
+        let mut doc = Document::new();
+        doc.apply_text(None, "这是**（重点）**内容\n".into())
+            .unwrap();
+        assert_eq!(doc.repair_cjk_emphasis().unwrap(), 1);
+        let saved = doc.current_markdown().unwrap();
+        assert!(saved.contains("（**重点**）"));
+        assert!(!saved.contains("**（重点）**"));
     }
 }

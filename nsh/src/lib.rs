@@ -376,6 +376,22 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let repair_cjk: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || {
+            let result = doc.borrow_mut().repair_cjk_emphasis();
+            match result {
+                Ok(0) => message.set(Some("没有需要修复的中文加粗".into())),
+                Ok(count) => {
+                    refresh();
+                    message.set(Some(format!("已修复 {count} 处中文加粗")));
+                }
+                Err(error) => message.set(Some(error)),
+            }
+        }
+    });
+
     let new_window: Rc<dyn Fn(Option<PathBuf>)> = Rc::new({
         move |path: Option<PathBuf>| {
             let exe = match std::env::current_exe() {
@@ -866,6 +882,7 @@ pub fn App() -> impl IntoElement {
         let open_find = open_find.clone();
         let goto_find = goto_find.clone();
         let open_quick = open_quick.clone();
+        let repair_cjk = repair_cjk.clone();
         set_application_menu(Some(vec![
             MenuItem::submenu(
                 "文件",
@@ -920,6 +937,8 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("查找上一个")
                         .shortcut("mod+shift+g")
                         .on_select(move || goto_find(-1)),
+                    MenuItem::separator(),
+                    MenuItem::new("修复中文加粗").on_select(move || repair_cjk()),
                 ],
             ),
             MenuItem::submenu(
