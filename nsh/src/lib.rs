@@ -117,6 +117,7 @@ pub fn App() -> impl IntoElement {
     let find_case = signal(false);
     let find_matches = signal(Vec::<(usize, usize)>::new());
     let find_active = signal(0usize);
+    let external_conflict = signal(false);
     let cursor_line = signal(1usize);
     let cursor_column = signal(1usize);
     let quick_open = signal(false);
@@ -157,6 +158,7 @@ pub fn App() -> impl IntoElement {
                     settings.borrow_mut().touch_recent(&path);
                     settings.borrow().save();
                     recent.set(settings.borrow().recent.clone());
+                    external_conflict.set(false);
                     message.set(None);
                     revision.update(|r| *r += 1);
                     refresh();
@@ -196,6 +198,7 @@ pub fn App() -> impl IntoElement {
                     settings.borrow_mut().touch_recent(&path);
                     settings.borrow().save();
                     recent.set(settings.borrow().recent.clone());
+                    external_conflict.set(false);
                     message.set(None);
                     refresh();
                 }
@@ -349,6 +352,7 @@ pub fn App() -> impl IntoElement {
                     let result = doc.borrow_mut().save();
                     match result {
                         Ok(_) => {
+                            external_conflict.set(false);
                             message.set(None);
                             refresh();
                         }
@@ -367,6 +371,7 @@ pub fn App() -> impl IntoElement {
             let result = doc.borrow_mut().reset_text(None, String::new());
             match result {
                 Ok(()) => {
+                    external_conflict.set(false);
                     message.set(None);
                     refresh();
                     doc.borrow().session.focus();
@@ -1132,6 +1137,7 @@ pub fn App() -> impl IntoElement {
                 return;
             }
             if dirty.get_untracked() {
+                external_conflict.set(true);
                 message.set(Some(
                     "文件已在磁盘更新；当前有未保存修改，保存会覆盖外部内容".into(),
                 ));
@@ -1140,6 +1146,7 @@ pub fn App() -> impl IntoElement {
             let result = doc.borrow_mut().open_path(&path);
             match result {
                 Ok(()) => {
+                    external_conflict.set(false);
                     refresh();
                     message.set(Some("文件已在磁盘更新，已重新载入".into()));
                 }
@@ -1173,7 +1180,7 @@ pub fn App() -> impl IntoElement {
             }
             let doc = doc.clone();
             set_timeout(Duration::from_millis(800), move || {
-                if revision.get_untracked() != seq {
+                if revision.get_untracked() != seq || external_conflict.get_untracked() {
                     return;
                 }
                 let mut doc = doc.borrow_mut();
@@ -1196,7 +1203,7 @@ pub fn App() -> impl IntoElement {
             let seq = revision.get_untracked();
             let doc = doc.clone();
             set_timeout(Duration::from_millis(800), move || {
-                if revision.get_untracked() != seq {
+                if revision.get_untracked() != seq || external_conflict.get_untracked() {
                     return;
                 }
                 let mut doc = doc.borrow_mut();
