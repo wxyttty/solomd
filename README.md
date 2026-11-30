@@ -8,7 +8,10 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **WYSIWYG editing**: headings, paragraphs, emphasis, strike, inline code, links, quotes, ordered/unordered/task lists, code blocks, tables, images, and horizontal rules.
 - **Source mode**: `⌘/` switches between the rich document and raw Markdown. Front matter and line endings survive the round trip.
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
-- **Typography**: centered reading column, light/dark/system appearance, and a focus mode that dims every block except the one being edited.
+- **Code and diagrams**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view, and source mode edits the fence.
+- **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited, and typewriter mode that keeps the caret line around 42% from the top.
+- **Export**: standalone themed HTML from the menu; PDF through `pandoc` + `typst`, with Chinese text intact.
+- **Multiple windows**: File → New Window starts an independent process, useful for two notes side by side.
 - **Navigation**: recent files and outline sidebar (`⌘⇧1`), word count, character count, and reading time.
 - **AI writing**: select text to get an AI menu. Continue uses the text before the cursor as context. Streamed results can replace, insert, copy, retry, or stop. Only OpenAI-compatible endpoints are supported; API keys live in the system keychain.
 
@@ -36,7 +39,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` is a Rust app on NSH 0.7.2. `cargo run` starts the macOS backend during development. Packaging needs the `nsh` CLI:
+`nsh/` is a Rust app on NSH 0.7.2. `cargo run` starts the macOS backend during development. Packaging needs the `nsh` CLI. PDF export needs `pandoc` and `typst` (`brew install pandoc typst`); without them only the export action fails, editing is unaffected.
 
 ```sh
 nsh package --target macos
@@ -49,6 +52,7 @@ nsh package --target macos
 3. Select text and press the floating “AI writing” button.
 4. Before the first AI request, fill in provider, base URL, model, and API key in AI settings.
 5. `⌘⇧1` opens recent files and the outline; `⌘/` switches source mode.
+6. The File menu exports HTML/PDF and opens independent new windows.
 
 ## Design choices
 
@@ -65,6 +69,9 @@ nsh/
   src/document.rs document model, Markdown/front matter/image paths, atomic save
   src/settings.rs recent files, reading width, appearance, AI connection
   src/ai.rs       OpenAI-compatible streaming client, prompts, keychain
+  src/highlight.rs syntect code highlighting through RichEditor decorations
+  src/mermaid.rs  Mermaid fence ↔ atom node, SVG rendering
+  src/export.rs   HTML export, pandoc/typst PDF export
   theme.json      warm paper theme (light/dark)
   nsh.json        app metadata, file types, packaging
 docs/adr/         architecture decisions
@@ -74,7 +81,7 @@ docs/adr/         architecture decisions
 
 - macOS is verified: compile, unit tests, UI tests, and a real window launch.
 - Windows/Linux are kept buildable in direction but are not verified yet.
-- Math, Mermaid, HTML/PDF export, typewriter mode, and multi-window are later work.
+- Math (KaTeX/RaTeX) and printing are later work; Mermaid fences are edited in source mode.
 
 ## License and credits
 

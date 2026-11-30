@@ -26,3 +26,9 @@
 | ExtensionManager | 把 starter kit 与 table kit 解析成 schema、插件和命令表的对象 |
 | 事务（transaction） | 一次可撤销的文档修改；命令、AI 替换和源码切回都通过它提交 |
 | `dynamic` | NSH 的响应式子视图构造器；用于按信号切换富文本 / 源码模式 |
+| 代码高亮 | syntect 把代码块 token 颜色算成 RichEditor 行内 decorations；不改文档内容 |
+| Mermaid 节点 | 编辑器内的 `mermaid` atom 节点，attrs.source 存围栏原文；保存时转回 ```mermaid 围栏 |
+| 导出 HTML | 用 `markdown` crate 转 GFM HTML，内联当前浅色/深色主题 |
+| 导出 PDF | 写临时 Markdown，调用 `pandoc --pdf-engine=typst`；缺少工具时只报错 |
+| 打字机模式 | 选区变化时把光标行滚到视口上方约 42% 的排版模式 |
+| 新窗口 | 文件菜单启动独立进程打开同一应用；每篇文档一个进程，互不影响 |

@@ -8,7 +8,10 @@
 - **所见即所得**：标题、段落、粗斜体、删除线、行内代码、链接、引用、有序/无序/任务列表、代码块、表格、图片、分隔线。
 - **源码模式**：`⌘/` 在富文本与 Markdown 源码之间切换；切回时重新解析，保存时保留 front matter 与换行符。
 - **图片**：粘贴或拖入图片，复制到文档同目录的 `assets/`，编辑时用绝对路径渲染，保存时写回相对路径。
-- **排版**：居中的阅读栏、明暗/跟随系统外观、专注模式（当前块高亮，其余淡化）。
+- **代码与图表**：代码块按语言做语法高亮；` ```mermaid ` 围栏在富文本中直接渲染为 SVG，源码模式可改回围栏。
+- **排版**：居中的阅读栏、明暗/跟随系统外观、专注模式（当前块高亮，其余淡化）、打字机模式（光标行保持在视口上方约 42%）。
+- **导出**：菜单可导出独立 HTML（内联主题）；PDF 走 `pandoc` + `typst`，保留中文排版。
+- **多窗口**：文件菜单的“新窗口”启动一个独立进程，适合并排两篇笔记。
 - **导航**：最近文件与大纲侧栏 `⌘⇧1`、字数/字符数/阅读时间。
 - **AI 写作**：选中文字弹出 AI 菜单；续写用光标前的文本作上下文；结果流式显示，可替换、插入、复制、重试、停止。只接 OpenAI 兼容接口，API key 存系统钥匙串。
 
@@ -36,7 +39,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` 是 NSH 0.7.2 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；打包时需要 `nsh` CLI：
+`nsh/` 是 NSH 0.7.2 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；打包时需要 `nsh` CLI。PDF 导出需要 `pandoc` 与 `typst`（`brew install pandoc typst`），未安装时只会报错，不影响编辑。
 
 ```sh
 nsh package --target macos
@@ -49,6 +52,7 @@ nsh package --target macos
 3. 选中一段文字，点浮出的「AI 写作」，选择动作。
 4. 首次使用 AI 前，在 AI 设置里填 provider、base URL、模型和 API key。
 5. `⌘⇧1` 打开最近文件与大纲；`⌘/` 切换源码模式。
+6. 文件菜单可导出 HTML/PDF，或打开独立的新窗口。
 
 ## 设计取舍
 
@@ -65,6 +69,9 @@ nsh/
   src/document.rs 文档模型、Markdown/front matter/图片路径、原子保存
   src/settings.rs 最近文件、阅读宽度、外观、AI 连接信息
   src/ai.rs       OpenAI 兼容流式客户端、五项动作提示词、钥匙串
+  src/highlight.rs syntect 代码块高亮（RichEditor decorations）
+  src/mermaid.rs  Mermaid 围栏 ↔ atom 节点、SVG 渲染
+  src/export.rs   HTML 导出、pandoc/typst PDF 导出
   theme.json      暖纸色主题（浅色/深色）
   nsh.json        应用元数据、文件类型、打包配置
 docs/adr/         架构决策
@@ -74,7 +81,7 @@ docs/adr/         架构决策
 
 - macOS 已验证：编译、单元测试、UI 测试、真实窗口启动。
 - Windows/Linux 代码保持可编译方向，尚未验证。
-- 数学公式、Mermaid、导出 HTML/PDF、打字机模式、多窗口在后续版本。
+- 数学公式（KaTeX/RaTeX）与打印仍在后续版本；Mermaid 使用源码模式编辑围栏。
 
 ## 许可与致谢
 
