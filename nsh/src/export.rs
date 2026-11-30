@@ -8,8 +8,9 @@ use std::process::Command;
 
 /// 把 Markdown 转成独立 HTML：内联样式、代码高亮、表格、任务列表。
 pub fn markdown_to_html(markdown: &str, title: &str, dark: bool) -> String {
-    let body = markdown::to_html_with_options(markdown, &markdown::Options::gfm())
-        .unwrap_or_else(|error| format!("<pre>Markdown 解析失败：{error}</pre>"));
+    let body =
+        markdown::to_html_with_options(strip_front_matter(markdown), &markdown::Options::gfm())
+            .unwrap_or_else(|error| format!("<pre>Markdown 解析失败：{error}</pre>"));
     let (bg, fg, muted, border, code_bg, accent) = if dark {
         (
             "#1b1916", "#e9e3d8", "#a79e91", "#3a342d", "#24211d", "#e08a5f",
@@ -63,6 +64,24 @@ input[type="checkbox"] {{ margin-right: 0.5em; }}
 </html>
 "#
     )
+}
+
+/// 去掉 YAML front matter：HTML 正文不显示元数据。
+fn strip_front_matter(markdown: &str) -> &str {
+    let normalized = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let Some(rest) = normalized
+        .strip_prefix("---\n")
+        .or_else(|| normalized.strip_prefix("---\r\n"))
+    else {
+        return normalized;
+    };
+    match rest.find("\n---") {
+        Some(end) => {
+            let after = &rest[end + 4..];
+            after.strip_prefix("\r\n").unwrap_or(after)
+        }
+        None => normalized,
+    }
 }
 
 fn escape_html(text: &str) -> String {
@@ -143,6 +162,13 @@ mod tests {
         assert!(html.contains("<code>代码</code>"));
         assert!(html.contains("--bg: #fbfaf7"));
         assert!(html.contains("<title>测试</title>"));
+    }
+
+    #[test]
+    fn front_matter_is_not_rendered() {
+        let html = markdown_to_html("---\ntitle: 元数据\n---\n\n# 正文\n", "t", false);
+        assert!(html.contains("<h1>正文</h1>"));
+        assert!(!html.contains("元数据"));
     }
 
     #[test]

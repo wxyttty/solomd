@@ -376,6 +376,27 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let paste_plain: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || {
+            let doc = doc.clone();
+            let refresh = refresh.clone();
+            spawn(async move {
+                let text = clipboard_string().await;
+                if text.is_empty() {
+                    return;
+                }
+                if doc.borrow().session.paste_text(&text) {
+                    doc.borrow_mut().dirty = true;
+                    refresh();
+                } else {
+                    message.set(Some("粘贴失败".into()));
+                }
+            });
+        }
+    });
+
     let repair_cjk: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -477,6 +498,7 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let refresh = refresh.clone();
         move || {
+            find_open.set(false);
             if source_mode.get() {
                 let result = doc.borrow_mut().end_source();
                 match result {
@@ -814,6 +836,10 @@ pub fn App() -> impl IntoElement {
         let recompute = recompute_find.clone();
         let goto = goto_find.clone();
         move || {
+            if source_mode.get_untracked() {
+                message.set(Some("源码模式暂不支持查找，切回富文本后再试".into()));
+                return;
+            }
             find_open.set(true);
             recompute();
             if !find_matches.get_untracked().is_empty() {
@@ -883,6 +909,7 @@ pub fn App() -> impl IntoElement {
         let goto_find = goto_find.clone();
         let open_quick = open_quick.clone();
         let repair_cjk = repair_cjk.clone();
+        let paste_plain = paste_plain.clone();
         set_application_menu(Some(vec![
             MenuItem::submenu(
                 "文件",
@@ -923,6 +950,9 @@ pub fn App() -> impl IntoElement {
                     MenuItem::role(MenuRole::Cut),
                     MenuItem::role(MenuRole::Copy),
                     MenuItem::role(MenuRole::Paste),
+                    MenuItem::new("粘贴为纯文本")
+                        .shortcut("mod+shift+v")
+                        .on_select(move || paste_plain()),
                     MenuItem::new("全选")
                         .shortcut("mod+a")
                         .on_select(move || select_all()),
@@ -1042,6 +1072,10 @@ pub fn App() -> impl IntoElement {
     on_key("mod+p", {
         let open_quick = open_quick.clone();
         move |_| open_quick()
+    });
+    on_key("mod+shift+v", {
+        let paste_plain = paste_plain.clone();
+        move |_| paste_plain()
     });
     on_key("mod+f", {
         let open_find = open_find.clone();
