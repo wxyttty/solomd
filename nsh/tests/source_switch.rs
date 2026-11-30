@@ -26,7 +26,7 @@ fn switching_files_leaves_source_mode_and_shows_the_new_document() {
     app.wait_for("b.md").unwrap();
     app.press("b.md").unwrap();
     app.wait_for("B 文档").unwrap();
-    assert!(app.screen().texts().iter().any(|text| *text == "源码"));
+    assert!(app.screen().texts().contains(&"源码"));
 
     original.save();
     let _ = fs::remove_dir_all(&dir);
