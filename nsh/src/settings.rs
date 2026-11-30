@@ -45,6 +45,8 @@ pub struct Settings {
     pub typewriter: bool,
     #[serde(default = "default_appearance")]
     pub appearance: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
     #[serde(default)]
     pub ai: AiSettings,
 }
@@ -55,6 +57,10 @@ fn default_width() -> f32 {
 
 fn default_font_size() -> f32 {
     16.0
+}
+
+fn default_theme() -> String {
+    "warm".into()
 }
 
 fn default_appearance() -> String {
@@ -71,6 +77,7 @@ impl Default for Settings {
             focus_mode: false,
             typewriter: false,
             appearance: default_appearance(),
+            theme: default_theme(),
             ai: AiSettings::default(),
         }
     }

@@ -70,6 +70,7 @@ pub fn App() -> impl IntoElement {
         "dark" => Appearance::Dark,
         _ => Appearance::System,
     });
+    apply_theme(&settings.borrow().theme);
     let initial = INITIAL_PATH.get().cloned().flatten();
     let (initial_doc, initial_error) = match &initial {
         Some(path) => match Document::open(path) {
@@ -105,6 +106,7 @@ pub fn App() -> impl IntoElement {
     let revision = signal(0u64);
     let width = signal(settings.borrow().reading_width);
     let font_size = signal(settings.borrow().font_size);
+    let theme_name = signal(settings.borrow().theme.clone());
     let source_mode = signal(false);
     let source_text = signal(SharedString::default());
     let selection = signal(SelectionInfo {
@@ -476,6 +478,17 @@ pub fn App() -> impl IntoElement {
             font_size.set(value);
             settings.borrow_mut().font_size = value;
             settings.borrow().save();
+        }
+    });
+
+    let set_theme: Rc<dyn Fn(String)> = Rc::new({
+        let settings = settings.clone();
+        move |name: String| {
+            if apply_theme(&name) {
+                theme_name.set(name.clone());
+                settings.borrow_mut().theme = name;
+                settings.borrow().save();
+            }
         }
     });
 
@@ -908,6 +921,7 @@ pub fn App() -> impl IntoElement {
         let set_appearance = set_appearance.clone();
         let set_width = set_width.clone();
         let set_font_size = set_font_size.clone();
+        let set_theme = set_theme.clone();
         let toggle_focus = toggle_focus.clone();
         let toggle_typewriter = toggle_typewriter.clone();
         let open_find = open_find.clone();
@@ -1044,6 +1058,29 @@ pub fn App() -> impl IntoElement {
                                 let set_appearance = set_appearance.clone();
                                 move || set_appearance(Appearance::Dark)
                             }),
+                        ],
+                    ),
+                    MenuItem::submenu(
+                        "配色",
+                        vec![
+                            MenuItem::new("暖纸")
+                                .checked(theme_name.get() == "warm")
+                                .on_select({
+                                    let set_theme = set_theme.clone();
+                                    move || set_theme("warm".into())
+                                }),
+                            MenuItem::new("石墨")
+                                .checked(theme_name.get() == "graphite")
+                                .on_select({
+                                    let set_theme = set_theme.clone();
+                                    move || set_theme("graphite".into())
+                                }),
+                            MenuItem::new("青瓷")
+                                .checked(theme_name.get() == "celadon")
+                                .on_select({
+                                    let set_theme = set_theme.clone();
+                                    move || set_theme("celadon".into())
+                                }),
                         ],
                     ),
                     MenuItem::separator(),
@@ -2141,6 +2178,24 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn apply_theme(name: &str) -> bool {
+    let json = match name {
+        "graphite" => include_str!("../themes/graphite.json"),
+        "celadon" => include_str!("../themes/celadon.json"),
+        _ => include_str!("../theme.json"),
+    };
+    match nsh_base::tokens_of(Some(json)) {
+        Ok(tokens) => {
+            nsh_core::element::set_tokens(tokens);
+            true
+        }
+        Err(error) => {
+            eprintln!("[theme] {error}");
+            false
+        }
+    }
 }
 
 fn modified_at(path: &Path) -> Option<std::time::SystemTime> {
