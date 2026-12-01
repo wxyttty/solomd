@@ -456,6 +456,8 @@ pub fn App() -> impl IntoElement {
         "LaTeX",
     );
 
+    let print_preview = print_preview(doc.clone(), message, export_running);
+
     let save: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -1210,6 +1212,7 @@ pub fn App() -> impl IntoElement {
         let export_docx = export_docx.clone();
         let export_epub = export_epub.clone();
         let export_latex = export_latex.clone();
+        let print_preview = print_preview.clone();
         let new_doc = new_doc.clone();
         let new_window = new_window.clone();
         let reload_doc = reload_doc.clone();
@@ -1272,6 +1275,7 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("导出 Word…").on_select(move || export_docx()),
                     MenuItem::new("导出 ePub…").on_select(move || export_epub()),
                     MenuItem::new("导出 LaTeX…").on_select(move || export_latex()),
+                    MenuItem::new("打印预览…").on_select(move || print_preview()),
                     MenuItem::separator(),
                     MenuItem::role(MenuRole::Quit),
                 ],
@@ -2717,6 +2721,60 @@ fn table_command(
         Ok(true) => refresh(),
         Ok(false) => message.set(Some("请把光标放进表格".into())),
         Err(error) => message.set(Some(error)),
+    })
+}
+
+fn print_preview(
+    doc: Rc<RefCell<Document>>,
+    message: Signal<Option<String>>,
+    export_running: Signal<bool>,
+) -> Rc<dyn Fn()> {
+    Rc::new(move || {
+        if export_running.get() {
+            return;
+        }
+        let (markdown, source_path) = {
+            let doc = doc.borrow();
+            let markdown = match doc.current_markdown() {
+                Ok(markdown) => markdown,
+                Err(error) => {
+                    message.set(Some(error));
+                    return;
+                }
+            };
+            (markdown, doc.path.clone())
+        };
+        let Some(source_path) = source_path else {
+            message.set(Some("先保存文档，再打印预览".into()));
+            return;
+        };
+        spawn(async move {
+            export_running.set(true);
+            message.set(Some("正在生成打印预览…".into()));
+            let result = nsh_core::element::blocking(move || {
+                let dir = source_path.parent().unwrap_or_else(|| Path::new("."));
+                let temp_md = dir.join(format!(".solomd-print-{}.md", std::process::id()));
+                let temp_pdf =
+                    std::env::temp_dir().join(format!("solomd-print-{}.pdf", std::process::id()));
+                if let Err(error) = std::fs::write(&temp_md, markdown) {
+                    return Err(format!("写入临时文件失败：{error}"));
+                }
+                let result = crate::export::export_pdf(&temp_md, &temp_pdf);
+                let _ = std::fs::remove_file(&temp_md);
+                result.map(|()| temp_pdf)
+            })
+            .await
+            .map_err(|error| format!("打印预览失败：{error}"))
+            .and_then(|result| result);
+            export_running.set(false);
+            match result {
+                Ok(pdf) => {
+                    let _ = nsh_core::element::open_path(pdf).await;
+                    message.set(None);
+                }
+                Err(error) => message.set(Some(error)),
+            }
+        });
     })
 }
 
