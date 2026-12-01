@@ -559,6 +559,38 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let insert_toc: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || match doc.borrow_mut().insert_toc() {
+            Ok(()) => {
+                refresh();
+                doc.borrow().session.focus();
+            }
+            Err(error) => message.set(Some(error)),
+        }
+    });
+
+    let insert_image: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || {
+            let picked = pick_paths(OpenDialog::files().filter(FileFilter::new(
+                "图片",
+                [
+                    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif",
+                ],
+            )));
+            let doc = doc.clone();
+            let refresh = refresh.clone();
+            spawn(async move {
+                if let Ok(Some(paths)) = picked.await {
+                    insert_images(&doc, &refresh, &message, paths);
+                }
+            });
+        }
+    });
+
     let repair_cjk: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -1124,6 +1156,8 @@ pub fn App() -> impl IntoElement {
         let open_quick = open_quick.clone();
         let repair_cjk = repair_cjk.clone();
         let paste_plain = paste_plain.clone();
+        let insert_toc = insert_toc.clone();
+        let insert_image = insert_image.clone();
         set_application_menu(Some(vec![
             MenuItem::submenu(
                 "文件",
@@ -1189,6 +1223,13 @@ pub fn App() -> impl IntoElement {
                         .on_select(move || goto_find(-1)),
                     MenuItem::separator(),
                     MenuItem::new("修复中文加粗").on_select(move || repair_cjk()),
+                ],
+            ),
+            MenuItem::submenu(
+                "插入",
+                vec![
+                    MenuItem::new("图片…").on_select(move || insert_image()),
+                    MenuItem::new("目录").on_select(move || insert_toc()),
                 ],
             ),
             MenuItem::submenu(
@@ -1659,6 +1700,26 @@ pub fn App() -> impl IntoElement {
                                                                 },
                                                             )
                                                             .component_ref(&source_editor)
+                                                            .on_selection_change(
+                                                                move |all: &Vec<
+                                                                    nsh_base::EditorSelection,
+                                                                >| {
+                                                                    if let Some(primary) =
+                                                                        all.last()
+                                                                    {
+                                                                        cursor_line.set(
+                                                                            primary.head.line
+                                                                                as usize
+                                                                                + 1,
+                                                                        );
+                                                                        cursor_column.set(
+                                                                            primary.head.column
+                                                                                as usize
+                                                                                + 1,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )
                                                             .on_change(
                                                                 move |value: &SharedString| {
                                                                     cb(value)
@@ -1886,6 +1947,21 @@ pub fn App() -> impl IntoElement {
                         .gap(px(12.0))
                         .child(text(move || {
                             format!("第 {} 行，第 {} 列", cursor_line.get(), cursor_column.get())
+                        }))
+                        .child(dynamic(move || {
+                            let selected = selection.get();
+                            if selected.empty {
+                                return view().into_element();
+                            }
+                            let chars = selected
+                                .text
+                                .chars()
+                                .filter(|c| !c.is_whitespace())
+                                .count();
+                            text(format!("已选 {chars} 字符"))
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground)
+                                .into_element()
                         }))
                         .child(text(move || status_text(stats.get()))),
                 ),

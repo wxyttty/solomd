@@ -17,6 +17,11 @@ fn toc_marker_renders_an_outline_block() {
             .iter()
             .any(|node| node.test_id.as_deref() == Some("toc"))
     );
-    assert!(!app.screen().texts().iter().any(|text| text.contains("[toc]")));
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.contains("[toc]"))
+    );
     let _ = fs::remove_file(&path);
 }

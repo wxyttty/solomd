@@ -12,7 +12,7 @@ use nsh_base::rich_editor::{
     commands::CommandRegistry,
     extensions::{ExtensionManager, kit, markdown::markdown},
     formats::{DocFormat, MarkdownFormat},
-    model::{Schema, Slice},
+    model::{Fragment, Schema, Slice},
     state::{EditorState, EditorStateConfig, Plugin, TextSelection},
     view::EditorSession,
 };
@@ -395,6 +395,21 @@ impl Document {
         Ok(())
     }
 
+    /// 在当前选区插入 `[toc]` 目录块。
+    pub fn insert_toc(&mut self) -> Result<(), String> {
+        let json = serde_json::json!([{ "type": "toc" }]);
+        let fragment =
+            Fragment::from_json(&self.schema, &json).map_err(|e| format!("创建目录块失败：{e}"))?;
+        let state = self.session.state();
+        let mut tr = state.tr();
+        tr.replace_selection(Slice::max_open(fragment, true));
+        self.session
+            .dispatch(tr)
+            .map_err(|e| format!("插入目录失败：{e}"))?;
+        self.dirty = true;
+        Ok(())
+    }
+
     /// 把 `text` 当作 Markdown，替换 `from..to`；空范围即插入。
     pub fn replace_selection(&mut self, from: usize, to: usize, text: &str) -> Result<(), String> {
         let fragment = MarkdownFormat::default()
@@ -734,6 +749,13 @@ mod tests {
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("本地"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inserts_a_toc_block() {
+        let mut doc = Document::new();
+        doc.insert_toc().unwrap();
+        assert!(doc.current_markdown().unwrap().contains("[toc]"));
     }
 
     #[test]
