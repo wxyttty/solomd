@@ -5,7 +5,7 @@ use nsh_testing::Headless;
 use solomd::settings::Settings;
 
 #[test]
-fn untitled_dirty_document_is_not_discarded_by_recent_open() {
+fn untitled_dirty_document_survives_recent_open_in_a_new_tab() {
     let original = Settings::load();
     let path = std::env::temp_dir().join(format!("solomd-switch-{}.md", std::process::id()));
     fs::write(&path, "# 另一篇\n").unwrap();
@@ -18,16 +18,13 @@ fn untitled_dirty_document_is_not_discarded_by_recent_open() {
     app.wait_for("未命名").unwrap();
     app.type_text("editor", "脏内容").unwrap();
     app.press("最近").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
     let name = path.file_name().unwrap().to_string_lossy().to_string();
     app.wait_for(&name).unwrap();
     app.press(&name).unwrap();
-    app.wait_for("未命名文档还有未保存内容，请先保存").unwrap();
-    assert!(
-        app.screen()
-            .texts()
-            .iter()
-            .any(|text| text.contains("脏内容"))
-    );
+    app.wait_for("另一篇").unwrap();
+    app.press("tab-0").unwrap();
+    app.wait_for("脏内容").unwrap();
 
     original.save();
     let _ = fs::remove_file(&path);

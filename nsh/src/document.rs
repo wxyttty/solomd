@@ -113,7 +113,9 @@ impl Document {
                     .with("mathInline", Arc::new(crate::math_nodes::MathInlineView))
                     .with("mathBlock", Arc::new(crate::math_nodes::MathBlockView))
                     .with("footnoteRef", Arc::new(crate::footnote::RefView))
-                    .with("footnoteDef", Arc::new(crate::footnote::DefView)),
+                    .with("footnoteDef", Arc::new(crate::footnote::DefView))
+                    .with("codeBlock", Arc::new(crate::code_block::CodeBlockView))
+                    .with("image", Arc::new(crate::image_view::ImageView)),
             ),
             source_override: None,
             front_matter: String::new(),
@@ -273,6 +275,17 @@ impl Document {
         self.disk_stamp = None;
         self.save_as(&path)?;
         Ok(path)
+    }
+
+    /// 把磁盘当前版本记为基线；标签页切换后不复用旧基线。
+    pub fn sync_disk_stamp(&mut self) {
+        self.disk_stamp = self.path.as_deref().and_then(disk_stamp);
+    }
+
+    /// 直接按 Markdown 写盘，供未挂载的标签页关窗保存。
+    pub fn write_markdown_atomic(path: &Path, markdown: &str) -> Result<(), String> {
+        atomic_write(path, markdown.as_bytes())
+            .map_err(|error| format!("保存 {} 失败：{error}", path.display()))
     }
 
     /// 磁盘版本是否已不同于上次读取/保存的版本。

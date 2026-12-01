@@ -4,11 +4,13 @@
 //! 最近文件、大纲与字数。AI 写作能力在后续模块接入。
 
 mod ai;
+mod code_block;
 mod document;
 mod export;
 mod find;
 mod footnote;
 mod highlight;
+mod image_view;
 mod math_nodes;
 mod math_render;
 mod mermaid;
@@ -43,6 +45,9 @@ use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 use settings::Settings;
 
+#[nsh_core::element::native_module("solomd/native")]
+fn native(_registry: &mut nsh_core::element::Registry) {}
+
 static INITIAL_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +56,19 @@ enum AiState {
     Running,
     Done,
     Failed,
+}
+
+#[derive(Clone)]
+struct TabSnapshot {
+    path: Option<PathBuf>,
+    markdown: String,
+    dirty: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct TabView {
+    label: String,
+    dirty: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -139,6 +157,8 @@ pub fn App() -> impl IntoElement {
     let quick_open = signal(false);
     let quick_query = signal(String::new());
     let quick_results = signal(Vec::<String>::new());
+    let lightbox = signal(None::<String>);
+    crate::image_view::install(lightbox);
     let ai_open = signal(false);
     let ai_settings_open = signal(false);
     let ai_state = signal(AiState::Idle);
@@ -152,6 +172,20 @@ pub fn App() -> impl IntoElement {
     let ai_key = signal(String::new());
     let ai_key_saved = signal(false);
 
+    let initial_markdown = doc.borrow().current_markdown().unwrap_or_default();
+    let initial_tab_path = doc.borrow().path.clone();
+    let initial_tab_dirty = doc.borrow().dirty;
+    let tabs = Rc::new(RefCell::new(vec![TabSnapshot {
+        path: initial_tab_path.clone(),
+        markdown: initial_markdown,
+        dirty: initial_tab_dirty,
+    }]));
+    let active_tab = signal(0usize);
+    let tab_views = signal(vec![TabView {
+        label: tab_label(initial_tab_path.as_deref()),
+        dirty: initial_tab_dirty,
+    }]);
+
     let refresh: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         move || {
@@ -163,32 +197,63 @@ pub fn App() -> impl IntoElement {
         }
     });
 
-    let open_doc: Rc<dyn Fn(PathBuf)> = Rc::new({
+    let refresh_tab_views: Rc<dyn Fn()> = Rc::new({
+        let tabs = tabs.clone();
+        move || {
+            tab_views.set(
+                tabs.borrow()
+                    .iter()
+                    .map(|tab| TabView {
+                        label: tab_label(tab.path.as_deref()),
+                        dirty: tab.dirty,
+                    })
+                    .collect(),
+            );
+        }
+    });
+
+    let store_active: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
-        let settings = settings.clone();
-        let refresh = refresh.clone();
-        move |path: PathBuf| {
-            if doc.borrow().dirty {
-                if doc.borrow().path.is_none() {
-                    message.set(Some("未命名文档还有未保存内容，请先保存".into()));
-                    return;
-                }
-                let saved = doc.borrow_mut().save();
-                if let Err(error) = saved {
-                    if doc.borrow().disk_changed() {
-                        external_conflict.set(true);
-                    }
-                    message.set(Some(error));
-                    return;
-                }
+        let tabs = tabs.clone();
+        let refresh_tab_views = refresh_tab_views.clone();
+        move || {
+            let (path, markdown, dirty) = {
+                let doc = doc.borrow();
+                (
+                    doc.path.clone(),
+                    doc.current_markdown().unwrap_or_default(),
+                    doc.dirty,
+                )
+            };
+            if let Some(tab) = tabs.borrow_mut().get_mut(active_tab.get_untracked()) {
+                tab.path = path;
+                tab.markdown = markdown;
+                tab.dirty = dirty;
             }
-            let result = doc.borrow_mut().open_path(&path);
+            refresh_tab_views();
+        }
+    });
+
+    let load_tab: Rc<dyn Fn(usize)> = Rc::new({
+        let doc = doc.clone();
+        let tabs = tabs.clone();
+        let refresh = refresh.clone();
+        let refresh_tab_views = refresh_tab_views.clone();
+        move |index: usize| {
+            let Some(tab) = tabs.borrow().get(index).cloned() else {
+                return;
+            };
+            let result = doc
+                .borrow_mut()
+                .apply_text(tab.path.clone(), tab.markdown.clone());
             match result {
                 Ok(()) => {
-                    settings.borrow_mut().touch_recent(&path);
-                    settings.borrow().save();
-                    recent.set(settings.borrow().recent.clone());
-                    external_conflict.set(false);
+                    {
+                        let mut doc = doc.borrow_mut();
+                        doc.dirty = tab.dirty;
+                        doc.sync_disk_stamp();
+                    }
+                    active_tab.set(index);
                     source_mode.set(false);
                     source_text.set(SharedString::default());
                     find_open.set(false);
@@ -196,23 +261,128 @@ pub fn App() -> impl IntoElement {
                     find_active.set(0);
                     cursor_line.set(1);
                     cursor_column.set(1);
-                    message.set(None);
+                    external_conflict.set(false);
                     revision.update(|r| *r += 1);
                     refresh();
+                    refresh_tab_views();
                     doc.borrow().session.focus();
                 }
-                Err(e) => message.set(Some(e)),
+                Err(error) => message.set(Some(error)),
             }
+        }
+    });
+
+    let switch_tab: Rc<dyn Fn(usize)> = Rc::new({
+        let store_active = store_active.clone();
+        let load_tab = load_tab.clone();
+        move |index: usize| {
+            if index == active_tab.get_untracked() {
+                return;
+            }
+            store_active();
+            load_tab(index);
+        }
+    });
+
+    let close_active_tab: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let tabs = tabs.clone();
+        let load_tab = load_tab.clone();
+        let refresh_tab_views = refresh_tab_views.clone();
+        move || {
+            if doc.borrow().dirty {
+                if doc.borrow().path.is_none() {
+                    message.set(Some("未命名标签页还有未保存内容，请先保存".into()));
+                    return;
+                }
+                if let Err(error) = doc.borrow_mut().save() {
+                    if doc.borrow().disk_changed() {
+                        external_conflict.set(true);
+                    }
+                    message.set(Some(error));
+                    return;
+                }
+            }
+            let index = active_tab.get_untracked();
+            tabs.borrow_mut().remove(index);
+            if tabs.borrow().is_empty() {
+                tabs.borrow_mut().push(TabSnapshot {
+                    path: None,
+                    markdown: String::new(),
+                    dirty: false,
+                });
+            }
+            let next = index.min(tabs.borrow().len().saturating_sub(1));
+            refresh_tab_views();
+            load_tab(next);
+        }
+    });
+
+    let close_tab: Rc<dyn Fn(usize)> = Rc::new({
+        let switch_tab = switch_tab.clone();
+        let close_active_tab = close_active_tab.clone();
+        move |index: usize| {
+            if index != active_tab.get_untracked() {
+                switch_tab(index);
+            }
+            close_active_tab();
+        }
+    });
+
+    let open_doc: Rc<dyn Fn(PathBuf)> = Rc::new({
+        let settings = settings.clone();
+        let tabs = tabs.clone();
+        let store_active = store_active.clone();
+        let load_tab = load_tab.clone();
+        let switch_tab = switch_tab.clone();
+        let refresh_tab_views = refresh_tab_views.clone();
+        move |path: PathBuf| {
+            if let Some(index) = tabs
+                .borrow()
+                .iter()
+                .position(|tab| tab.path.as_deref() == Some(path.as_path()))
+            {
+                switch_tab(index);
+                return;
+            }
+            let markdown = match fs::read_to_string(&path) {
+                Ok(markdown) => markdown,
+                Err(error) => {
+                    message.set(Some(format!("读取 {} 失败：{error}", path.display())));
+                    return;
+                }
+            };
+            store_active();
+            let index = tabs.borrow().len();
+            tabs.borrow_mut().push(TabSnapshot {
+                path: Some(path.clone()),
+                markdown,
+                dirty: false,
+            });
+            refresh_tab_views();
+            settings.borrow_mut().touch_recent(&path);
+            settings.borrow().save();
+            recent.set(settings.borrow().recent.clone());
+            message.set(None);
+            load_tab(index);
         }
     });
 
     let reload_now: Rc<dyn Fn(PathBuf)> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
+        let tabs = tabs.clone();
+        let refresh_tab_views = refresh_tab_views.clone();
         move |path: PathBuf| {
             let result = doc.borrow_mut().open_path(&path);
             match result {
                 Ok(()) => {
+                    let markdown = doc.borrow().current_markdown().unwrap_or_default();
+                    if let Some(tab) = tabs.borrow_mut().get_mut(active_tab.get_untracked()) {
+                        tab.path = Some(path);
+                        tab.markdown = markdown;
+                        tab.dirty = false;
+                    }
                     source_mode.set(false);
                     source_text.set(SharedString::default());
                     find_open.set(false);
@@ -222,6 +392,7 @@ pub fn App() -> impl IntoElement {
                     message.set(Some("已重新载入".into()));
                     revision.update(|r| *r += 1);
                     refresh();
+                    refresh_tab_views();
                 }
                 Err(error) => message.set(Some(error)),
             }
@@ -290,6 +461,7 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let settings = settings.clone();
         let refresh = refresh.clone();
+        let store_active = store_active.clone();
         move |path: PathBuf| {
             let result = doc.borrow_mut().save_as(&path);
             match result {
@@ -462,6 +634,7 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let refresh = refresh.clone();
         let save_as_dialog = save_as_dialog.clone();
+        let store_active = store_active.clone();
         move || {
             let path = doc.borrow().path.clone();
             match path {
@@ -472,6 +645,7 @@ pub fn App() -> impl IntoElement {
                             external_conflict.set(false);
                             message.set(None);
                             refresh();
+                            store_active();
                         }
                         Err(error) => {
                             if !doc.borrow().disk_changed() {
@@ -537,23 +711,20 @@ pub fn App() -> impl IntoElement {
     });
 
     let new_doc: Rc<dyn Fn()> = Rc::new({
-        let doc = doc.clone();
-        let refresh = refresh.clone();
+        let tabs = tabs.clone();
+        let store_active = store_active.clone();
+        let load_tab = load_tab.clone();
+        let refresh_tab_views = refresh_tab_views.clone();
         move || {
-            if doc.borrow().dirty {
-                message.set(Some("当前文档还有未保存内容，请先保存".into()));
-                return;
-            }
-            let result = doc.borrow_mut().reset_text(None, String::new());
-            match result {
-                Ok(()) => {
-                    external_conflict.set(false);
-                    message.set(None);
-                    refresh();
-                    doc.borrow().session.focus();
-                }
-                Err(e) => message.set(Some(e)),
-            }
+            store_active();
+            let index = tabs.borrow().len();
+            tabs.borrow_mut().push(TabSnapshot {
+                path: None,
+                markdown: String::new(),
+                dirty: false,
+            });
+            refresh_tab_views();
+            load_tab(index);
         }
     });
 
@@ -575,6 +746,22 @@ pub fn App() -> impl IntoElement {
                     message.set(Some("粘贴失败".into()));
                 }
             });
+        }
+    });
+
+    let repair_cjk: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || {
+            let result = doc.borrow_mut().repair_cjk_emphasis();
+            match result {
+                Ok(0) => message.set(Some("没有需要修复的中文加粗".into())),
+                Ok(count) => {
+                    refresh();
+                    message.set(Some(format!("已修复 {count} 处中文加粗")));
+                }
+                Err(error) => message.set(Some(error)),
+            }
         }
     });
 
@@ -602,18 +789,6 @@ pub fn App() -> impl IntoElement {
         }
     });
 
-    let table_row_before = table_command(doc.clone(), message, refresh.clone(), "addRowBefore");
-    let table_row_after = table_command(doc.clone(), message, refresh.clone(), "addRowAfter");
-    let table_delete_row = table_command(doc.clone(), message, refresh.clone(), "deleteRow");
-    let table_column_before =
-        table_command(doc.clone(), message, refresh.clone(), "addColumnBefore");
-    let table_column_after = table_command(doc.clone(), message, refresh.clone(), "addColumnAfter");
-    let table_delete_column = table_command(doc.clone(), message, refresh.clone(), "deleteColumn");
-    let table_header = table_command(doc.clone(), message, refresh.clone(), "toggleHeaderRow");
-    let table_merge = table_command(doc.clone(), message, refresh.clone(), "mergeCells");
-    let table_split = table_command(doc.clone(), message, refresh.clone(), "splitCell");
-    let table_delete = table_command(doc.clone(), message, refresh.clone(), "deleteTable");
-
     let insert_image: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -634,40 +809,17 @@ pub fn App() -> impl IntoElement {
         }
     });
 
-    let repair_cjk: Rc<dyn Fn()> = Rc::new({
-        let doc = doc.clone();
-        let refresh = refresh.clone();
-        move || {
-            let result = doc.borrow_mut().repair_cjk_emphasis();
-            match result {
-                Ok(0) => message.set(Some("没有需要修复的中文加粗".into())),
-                Ok(count) => {
-                    refresh();
-                    message.set(Some(format!("已修复 {count} 处中文加粗")));
-                }
-                Err(error) => message.set(Some(error)),
-            }
-        }
-    });
-
-    let new_window: Rc<dyn Fn(Option<PathBuf>)> = Rc::new({
-        move |path: Option<PathBuf>| {
-            let exe = match std::env::current_exe() {
-                Ok(exe) => exe,
-                Err(error) => {
-                    message.set(Some(format!("找不到应用路径：{error}")));
-                    return;
-                }
-            };
-            let mut command = std::process::Command::new(exe);
-            if let Some(path) = path {
-                command.arg(path);
-            }
-            if let Err(error) = command.spawn() {
-                message.set(Some(format!("打开新窗口失败：{error}")));
-            }
-        }
-    });
+    let table_row_before = table_command(doc.clone(), message, refresh.clone(), "addRowBefore");
+    let table_row_after = table_command(doc.clone(), message, refresh.clone(), "addRowAfter");
+    let table_delete_row = table_command(doc.clone(), message, refresh.clone(), "deleteRow");
+    let table_column_before =
+        table_command(doc.clone(), message, refresh.clone(), "addColumnBefore");
+    let table_column_after = table_command(doc.clone(), message, refresh.clone(), "addColumnAfter");
+    let table_delete_column = table_command(doc.clone(), message, refresh.clone(), "deleteColumn");
+    let table_header = table_command(doc.clone(), message, refresh.clone(), "toggleHeaderRow");
+    let table_merge = table_command(doc.clone(), message, refresh.clone(), "mergeCells");
+    let table_split = table_command(doc.clone(), message, refresh.clone(), "splitCell");
+    let table_delete = table_command(doc.clone(), message, refresh.clone(), "deleteTable");
 
     let toggle_sidebar: Rc<dyn Fn()> = Rc::new({
         let settings = settings.clone();
@@ -1002,36 +1154,30 @@ pub fn App() -> impl IntoElement {
     attributes.close_on_press = Some(false);
     current_window().set(attributes);
 
-    // 关窗时先落盘：有路径就保存；未命名且有改动则弹保存对话框并留在窗口。
+    // 关窗时保存所有有路径的标签页；未命名且有改动则留在窗口。
     {
         let doc = doc.clone();
-        let save_as = save_as_dialog.clone();
+        let tabs = tabs.clone();
+        let store_active = store_active.clone();
         let window = current_window();
         let close_window = window.clone();
         window.on_close_press(move |_| {
-            let (dirty, has_path) = {
-                let doc = doc.borrow();
-                (doc.dirty, doc.path.is_some())
-            };
-            if !dirty {
-                close_window.close();
-                return;
-            }
-            if has_path {
-                let result = doc.borrow_mut().save();
-                match result {
-                    Ok(_) => close_window.close(),
-                    Err(e) => {
-                        if doc.borrow().disk_changed() {
-                            external_conflict.set(true);
-                        }
-                        message.set(Some(e));
-                    }
+            store_active();
+            for tab in tabs.borrow().iter() {
+                if !tab.dirty {
+                    continue;
                 }
-                return;
+                let Some(path) = tab.path.as_ref() else {
+                    message.set(Some("未命名标签页还有未保存内容，请先保存".into()));
+                    return;
+                };
+                if let Err(error) = Document::write_markdown_atomic(path, &tab.markdown) {
+                    message.set(Some(error));
+                    return;
+                }
             }
-            message.set(Some("未命名文档还有未保存内容，请先保存".into()));
-            save_as();
+            let _ = doc;
+            close_window.close();
         });
     }
 
@@ -1214,7 +1360,6 @@ pub fn App() -> impl IntoElement {
         let export_latex = export_latex.clone();
         let print_preview = print_preview.clone();
         let new_doc = new_doc.clone();
-        let new_window = new_window.clone();
         let reload_doc = reload_doc.clone();
         let toggle_sidebar = toggle_sidebar.clone();
         let toggle_source = toggle_source.clone();
@@ -1250,12 +1395,9 @@ pub fn App() -> impl IntoElement {
             MenuItem::submenu(
                 "文件",
                 vec![
-                    MenuItem::new("新建")
+                    MenuItem::new("新建标签页")
                         .shortcut("mod+n")
                         .on_select(move || new_doc()),
-                    MenuItem::new("新窗口")
-                        .shortcut("mod+shift+n")
-                        .on_select(move || new_window(None)),
                     MenuItem::new("打开…")
                         .shortcut("mod+o")
                         .on_select(move || open_dialog()),
@@ -1450,6 +1592,10 @@ pub fn App() -> impl IntoElement {
         move |_| save()
     });
     on_key("mod+n", {
+        let new_doc = new_doc.clone();
+        move |_| new_doc()
+    });
+    on_key("mod+t", {
         let new_doc = new_doc.clone();
         move |_| new_doc()
     });
@@ -1712,6 +1858,95 @@ pub fn App() -> impl IntoElement {
                     }
                 })),
         )
+        .child(dynamic({
+            let switch_tab = switch_tab.clone();
+            let close_tab = close_tab.clone();
+            let new_doc = new_doc.clone();
+            move || {
+                let views = tab_views.get();
+                let active = active_tab.get();
+                let rows = views
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, tab)| {
+                        let switch = switch_tab.clone();
+                        let close = close_tab.clone();
+                        let label = tab.label.clone();
+                        let stored_dirty = tab.dirty;
+                        let is_active = active == index;
+                        view()
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(5.0))
+                            .bg(move || {
+                                if is_active {
+                                    theme().accent
+                                } else {
+                                    theme().card
+                                }
+                            })
+                            .hover(|style| style.bg(move || theme().accent.opacity(0.5)))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .test_id(if index == 0 { "tab-0" } else { "tab-other" })
+                                    .on_press(move || switch(index))
+                                    .child(dynamic(move || {
+                                        let is_dirty = if active_tab.get() == index {
+                                            dirty.get()
+                                        } else {
+                                            stored_dirty
+                                        };
+                                        text(format!(
+                                            "{}{}",
+                                            if is_dirty { "• " } else { "" },
+                                            label
+                                        ))
+                                        .text_size(px(12.0))
+                                        .into_element()
+                                    })),
+                            )
+                            .child(
+                                view()
+                                    .px(px(4.0))
+                                    .rounded(px(3.0))
+                                    .test_id(if index == 0 {
+                                        "tab-close-0"
+                                    } else {
+                                        "tab-close-other"
+                                    })
+                                    .hover(|style| style.bg(move || theme().border))
+                                    .on_press(move || close(index))
+                                    .child(text("×").text_size(px(14.0))),
+                            )
+                            .into_element()
+                    })
+                    .collect::<Vec<_>>();
+                view()
+                    .h(px(34.0))
+                    .w_full()
+                    .px(px(8.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .border_b(px(1.0))
+                    .border_color(move || theme().border)
+                    .child(
+                        scroll()
+                            .horizontal()
+                            .flex_1()
+                            .child(view().h_full().flex_row().items_center().children(rows)),
+                    )
+                    .child(bar_button("+", {
+                        let new_doc = new_doc.clone();
+                        move || new_doc()
+                    }))
+                    .into_element()
+            }
+        }))
         .child(
             view()
                 .flex_1()
@@ -2469,6 +2704,40 @@ pub fn App() -> impl IntoElement {
                     .into_element()
             }
         }))
+        .child(dynamic(move || {
+            let Some(src) = lightbox.get() else {
+                return view().into_element();
+            };
+            let close = move || lightbox.set(None);
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .bg(black())
+                .on_press(move || lightbox.set(None))
+                .child(
+                    view()
+                        .max_w(px(1000.0))
+                        .max_h(px(760.0))
+                        .p(px(12.0))
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            image(nsh_core::element::ImageSrc::from(src))
+                                .max_w(px(960.0))
+                                .max_h(px(700.0))
+                                .object_fit(ResizeMode::Contain),
+                        )
+                        .child(bar_button("关闭", close)),
+                )
+                .into_element()
+        }))
 }
 
 fn insert_images(
@@ -2626,6 +2895,12 @@ fn apply_theme_json(json: &str) -> bool {
             false
         }
     }
+}
+
+fn tab_label(path: Option<&Path>) -> String {
+    path.and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "未命名".into())
 }
 
 fn apply_theme(name: &str) -> bool {

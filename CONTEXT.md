@@ -31,7 +31,7 @@
 | 导出 HTML | 用 `markdown` crate 转 GFM HTML，内联当前浅色/深色主题 |
 | 导出 PDF | 写临时 Markdown，调用 `pandoc --pdf-engine=typst`；缺少工具时只报错 |
 | 打字机模式 | 选区变化时把光标行滚到视口上方约 42% 的排版模式 |
-| 新窗口 | 文件菜单启动独立进程打开同一应用；每篇文档一个进程，互不影响 |
+| 标签页 | 同一窗口内的文档快照；切换时保存当前正文并载入目标快照，撤销历史不跨标签 |
 | 查找匹配 | `find` 模块按文本节点收集查询的 UTF-16 范围；查找条负责跳转与替换 |
 | 快速打开 | `⌘P` 浮层，按路径子串过滤最近文件，回车/点击打开 |
 | 外部冲突 | 磁盘 mtime 变化且本地有未保存修改；状态栏提示并暂停自动保存 |
@@ -43,3 +43,5 @@
 | 脚注引用/定义 | `[^id]` → `footnoteRef`，`[^id]: text` 摘出后追加为 `footnoteDef`；保存还原 |
 | 导入配色 | 读取 NSH 主题 JSON，经 `tokens_of` 校验后 `set_tokens`，原文存入 settings |
 | 打印预览 | 用 pandoc/typst 生成临时 PDF，再 `open_path` 交给系统查看器 |
+| 代码块复制 | 自定义 codeBlock NodeView 的复制按钮，把 node.text_content 写入剪贴板 |
+| 图片 lightbox | 自定义 image NodeView 点击后把 src 写入 lightbox 信号，全屏浮层显示 |
