@@ -99,6 +99,7 @@ pub fn App() -> impl IntoElement {
     let focus_mode = signal(settings.borrow().focus_mode);
     let typewriter = signal(settings.borrow().typewriter);
     let editor_scroll = element_ref();
+    let source_editor = component_ref::<nsh_base::Editor>();
     let scroll_offset = signal(0.0f32);
     let scroll_viewport = signal(600.0f32);
     let message = signal(initial_error);
@@ -918,6 +919,9 @@ pub fn App() -> impl IntoElement {
     let recompute_find: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         move || {
+            if source_mode.get_untracked() {
+                return;
+            }
             let query = find_query.get_untracked();
             let matches = if query.is_empty() {
                 Vec::new()
@@ -939,6 +943,17 @@ pub fn App() -> impl IntoElement {
     let goto_find: Rc<dyn Fn(i64)> = Rc::new({
         let doc = doc.clone();
         move |delta: i64| {
+            if source_mode.get_untracked() {
+                if let Some(api) = source_editor.api::<nsh_base::EditorApi>() {
+                    let command = if delta < 0 {
+                        nsh_base::EditorCommand::FindPrevious
+                    } else {
+                        nsh_base::EditorCommand::FindNext
+                    };
+                    api.run(command);
+                }
+                return;
+            }
             let matches = find_matches.get_untracked();
             if matches.is_empty() {
                 return;
@@ -965,6 +980,12 @@ pub fn App() -> impl IntoElement {
         let recompute = recompute_find.clone();
         let goto = goto_find.clone();
         move || {
+            if source_mode.get_untracked() {
+                if let Some(api) = source_editor.api::<nsh_base::EditorApi>() {
+                    api.replace(find_replace.get_untracked());
+                }
+                return;
+            }
             let matches = find_matches.get_untracked();
             let index = find_active.get_untracked();
             let Some(&(from, to)) = matches.get(index) else {
@@ -986,6 +1007,12 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let recompute = recompute_find.clone();
         move || {
+            if source_mode.get_untracked() {
+                if let Some(api) = source_editor.api::<nsh_base::EditorApi>() {
+                    api.replace_all(find_replace.get_untracked());
+                }
+                return;
+            }
             let matches = find_matches.get_untracked();
             let text = find_replace.get_untracked();
             for &(from, to) in matches.iter().rev() {
@@ -1002,11 +1029,13 @@ pub fn App() -> impl IntoElement {
         let recompute = recompute_find.clone();
         let goto = goto_find.clone();
         move || {
+            find_open.set(true);
             if source_mode.get_untracked() {
-                message.set(Some("源码模式暂不支持查找，切回富文本后再试".into()));
+                if !find_query.get_untracked().is_empty() {
+                    goto(1);
+                }
                 return;
             }
-            find_open.set(true);
             recompute();
             if !find_matches.get_untracked().is_empty() {
                 goto(0);
@@ -1021,7 +1050,9 @@ pub fn App() -> impl IntoElement {
             let next = !find_case.get_untracked();
             find_case.set(next);
             find_active.set(0);
-            recompute();
+            if !source_mode.get_untracked() {
+                recompute();
+            }
             goto(0);
         }
     });
@@ -1584,6 +1615,32 @@ pub fn App() -> impl IntoElement {
                                                             .test_id("source-editor")
                                                             .auto_focus(true)
                                                             .classes(source_editor_classes())
+                                                            .search(move || {
+                                                                let query = find_query.get();
+                                                                (find_open.get()
+                                                                    && !query.is_empty())
+                                                                .then(|| {
+                                                                    let mut search =
+                                                                        nsh_base::EditorSearch::new(
+                                                                            query,
+                                                                        );
+                                                                    search.case_sensitive =
+                                                                        find_case.get();
+                                                                    search
+                                                                })
+                                                            })
+                                                            .on_search_change(
+                                                                move |result: &nsh_base::EditorSearchResult| {
+                                                                    let count = result.count as usize;
+                                                                    find_matches
+                                                                        .set(vec![(0, 0); count]);
+                                                                    find_active.set(
+                                                                        result.current.unwrap_or(0)
+                                                                            as usize,
+                                                                    );
+                                                                },
+                                                            )
+                                                            .component_ref(&source_editor)
                                                             .on_change(
                                                                 move |value: &SharedString| {
                                                                     cb(value)
