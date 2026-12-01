@@ -40,6 +40,10 @@ debug = 1
 [profile.dev.package."*"]
 debug = false
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSWindow"] }
+
 [dev-dependencies]
 nsh-engine = "0.7.2"
 nsh-testing = "0.7.2"

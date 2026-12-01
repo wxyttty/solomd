@@ -2960,22 +2960,29 @@ fn apply_theme_json(json: &str) -> bool {
 }
 
 fn activate_app() {
-    // Finder 投递文件时，已有实例可能被隐藏或最小化；按当前 bundle 路径把应用带回前台。
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(app) = exe
-        .ancestors()
-        .find(|path| path.extension().is_some_and(|ext| ext == "app"))
-    else {
-        return;
-    };
-    let _ = std::process::Command::new("open")
-        .arg("-a")
-        .arg(app)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    nsh_core::element::run_on_main_thread(|| {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::MainThreadMarker;
+            use objc2_app_kit::NSApplication;
+
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+            let windows = app.windows();
+            if let Some(window) = windows
+                .iter()
+                .find(|window| window.title().to_string() == "SoloMD")
+            {
+                window.deminiaturize(None);
+                window.makeKeyAndOrderFront(None);
+                window.orderFrontRegardless();
+            }
+        }
+    });
 }
 
 fn tab_label(path: Option<&Path>) -> String {
