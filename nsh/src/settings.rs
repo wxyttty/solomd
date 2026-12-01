@@ -48,6 +48,8 @@ pub struct Settings {
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
+    pub theme_json: Option<String>,
+    #[serde(default)]
     pub ai: AiSettings,
 }
 
@@ -78,6 +80,7 @@ impl Default for Settings {
             typewriter: false,
             appearance: default_appearance(),
             theme: default_theme(),
+            theme_json: None,
             ai: AiSettings::default(),
         }
     }

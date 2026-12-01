@@ -40,3 +40,5 @@
 | 导出 Word/ePub/LaTeX | 与 PDF 共用 pandoc；Word 为 docx，ePub 为 epub，LaTeX 为 tex |
 | 数学节点 | `$...$` → `mathInline`，`$$...$$` → `mathBlock`；RaTeX 画成 canvas，保存时还原 TeX |
 | 表格命令 | 表格菜单通过命令表执行 addRowBefore/After、addColumnBefore/After、deleteRow/Column/Table、toggleHeaderRow |
+| 脚注引用/定义 | `[^id]` → `footnoteRef`，`[^id]: text` 摘出后追加为 `footnoteDef`；保存还原 |
+| 导入配色 | 读取 NSH 主题 JSON，经 `tokens_of` 校验后 `set_tokens`，原文存入 settings |

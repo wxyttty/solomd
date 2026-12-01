@@ -74,7 +74,15 @@ pub fn App() -> impl IntoElement {
         "dark" => Appearance::Dark,
         _ => Appearance::System,
     });
-    apply_theme(&settings.borrow().theme);
+    if settings.borrow().theme == "custom" {
+        if let Some(json) = settings.borrow().theme_json.as_deref() {
+            apply_theme_json(json);
+        } else {
+            apply_theme("warm");
+        }
+    } else {
+        apply_theme(&settings.borrow().theme);
+    }
     crate::math_nodes::set_base_size(settings.borrow().font_size);
     let initial = INITIAL_PATH.get().cloned().flatten();
     let (initial_doc, initial_error) = match &initial {
@@ -713,6 +721,37 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let import_theme: Rc<dyn Fn()> = Rc::new({
+        let settings = settings.clone();
+        move || {
+            let picked =
+                pick_paths(OpenDialog::files().filter(FileFilter::new("主题 JSON", ["json"])));
+            let settings = settings.clone();
+            spawn(async move {
+                let Ok(Some(paths)) = picked.await else {
+                    return;
+                };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let Ok(json) = fs::read_to_string(&path) else {
+                    message.set(Some("读取主题文件失败".into()));
+                    return;
+                };
+                match nsh_base::tokens_of(Some(&json)) {
+                    Ok(tokens) => {
+                        nsh_core::element::set_tokens(tokens);
+                        settings.borrow_mut().theme = "custom".into();
+                        settings.borrow_mut().theme_json = Some(json);
+                        settings.borrow().save();
+                        message.set(Some("已导入配色".into()));
+                    }
+                    Err(error) => message.set(Some(format!("配色格式错误：{error}"))),
+                }
+            });
+        }
+    });
+
     let toggle_focus: Rc<dyn Fn()> = Rc::new({
         let settings = settings.clone();
         move || {
@@ -1183,6 +1222,7 @@ pub fn App() -> impl IntoElement {
         let set_width = set_width.clone();
         let set_font_size = set_font_size.clone();
         let set_theme = set_theme.clone();
+        let import_theme = import_theme.clone();
         let toggle_focus = toggle_focus.clone();
         let toggle_typewriter = toggle_typewriter.clone();
         let open_find = open_find.clone();
@@ -1386,6 +1426,8 @@ pub fn App() -> impl IntoElement {
                                     let set_theme = set_theme.clone();
                                     move || set_theme("celadon".into())
                                 }),
+                            MenuItem::separator(),
+                            MenuItem::new("导入配色…").on_select(move || import_theme()),
                         ],
                     ),
                     MenuItem::separator(),
@@ -2567,6 +2609,19 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn apply_theme_json(json: &str) -> bool {
+    match nsh_base::tokens_of(Some(json)) {
+        Ok(tokens) => {
+            nsh_core::element::set_tokens(tokens);
+            true
+        }
+        Err(error) => {
+            eprintln!("[theme] {error}");
+            false
+        }
+    }
 }
 
 fn apply_theme(name: &str) -> bool {
