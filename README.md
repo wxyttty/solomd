@@ -95,7 +95,7 @@ docs/adr/         architecture decisions
 
 - macOS is verified: compile, unit tests, UI tests, and a real window launch.
 - Windows/Linux are kept buildable in direction but are not verified yet.
-- The native print dialog is not exposed by NSH, so printing goes through Print Preview; Mermaid, math, and footnotes are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/LaTeX typeset it through pandoc. Switching tabs rebuilds the editor state, so undo history is not kept across tabs.
+- The native print dialog is not exposed by NSH, so printing goes through Print Preview; Mermaid, math, and footnotes are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/LaTeX typeset it through pandoc. Each tab keeps its own `Document` and history, so undo/redo still works after switching; scroll position and source mode are not restored per tab.
 
 ## License and credits
 

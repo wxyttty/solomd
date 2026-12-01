@@ -277,17 +277,6 @@ impl Document {
         Ok(path)
     }
 
-    /// 把磁盘当前版本记为基线；标签页切换后不复用旧基线。
-    pub fn sync_disk_stamp(&mut self) {
-        self.disk_stamp = self.path.as_deref().and_then(disk_stamp);
-    }
-
-    /// 直接按 Markdown 写盘，供未挂载的标签页关窗保存。
-    pub fn write_markdown_atomic(path: &Path, markdown: &str) -> Result<(), String> {
-        atomic_write(path, markdown.as_bytes())
-            .map_err(|error| format!("保存 {} 失败：{error}", path.display()))
-    }
-
     /// 磁盘版本是否已不同于上次读取/保存的版本。
     pub fn disk_changed(&self) -> bool {
         let Some(path) = &self.path else {
