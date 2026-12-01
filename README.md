@@ -9,7 +9,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Source mode**: `⌘/` switches between the rich document and raw Markdown. Front matter and line endings survive the round trip.
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
 - **Code, diagrams, and math**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view; `[toc]` becomes a clickable outline; `$...$` and `$$...$$` render through RaTeX. Source mode edits fences and TeX source.
-- **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited, typewriter mode that keeps the caret line around 42% from the top, and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
+- **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited (`⌘⇧F` or the “Focus” toolbar button), typewriter mode that keeps the caret line around 42% from the top (`⌘⇧T` or the “Typewriter” button), and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
 - **Export and print**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact; Print Preview makes a PDF and hands it to the system viewer.
 - **Tabs**: several documents share one window; opening a file, `⌘T`, or the tab bar `+` adds a tab. Closing a tab saves documents that have a path.
 - **Themes**: Warm Paper, Graphite, and Celadon are built in; the View menu can import an NSH theme JSON.
@@ -60,7 +60,7 @@ nsh package --target macos
 4. Before the first AI request, fill in provider, base URL, model, and API key in AI settings.
 5. `⌘⇧1` opens recent files and the outline; `⌘/` switches source mode.
 6. `⌘F` finds and replaces; `⌘P` opens recent files; `⌘T` opens a tab and `⌘W` closes it; the File menu exports HTML/PDF/Word/ePub/LaTeX.
-7. The View menu sets reading width, body font size, appearance, focus mode, and typewriter mode.
+7. The View menu or the toolbar buttons switch focus mode and typewriter mode; the shortcuts are `⌘⇧F` and `⌘⇧T`.
 
 ## Design choices
 

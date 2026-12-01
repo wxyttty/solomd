@@ -131,7 +131,7 @@ pub fn App() -> impl IntoElement {
     let editor_scroll = element_ref();
     let source_editor = component_ref::<nsh_base::Editor>();
     let scroll_offset = signal(0.0f32);
-    let scroll_viewport = signal(600.0f32);
+    let scroll_viewport = signal(680.0f32);
     let message = signal(initial_error);
     let export_running = signal(false);
     let revision = signal(0u64);
@@ -1538,9 +1538,11 @@ pub fn App() -> impl IntoElement {
                         .shortcut("mod+/")
                         .on_select(move || toggle_source()),
                     MenuItem::new("专注模式")
+                        .shortcut("mod+shift+f")
                         .checked(focus_mode.get())
                         .on_select(move || toggle_focus()),
                     MenuItem::new("打字机模式")
+                        .shortcut("mod+shift+t")
                         .checked(typewriter.get())
                         .on_select(move || toggle_typewriter()),
                     MenuItem::separator(),
@@ -1763,6 +1765,39 @@ pub fn App() -> impl IntoElement {
         });
     }
 
+    let scroll_caret: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            if source_mode.get_untracked() {
+                return;
+            }
+            let Some(y) = ({
+                let doc = doc.borrow();
+                let head = doc.session.state().selection().head();
+                doc.session
+                    .coords_at_pos(head)
+                    .map(|bounds| bounds.origin.y.0)
+            }) else {
+                return;
+            };
+            let viewport = scroll_viewport.get_untracked().max(200.0);
+            let offset = scroll_offset.get_untracked();
+            let target = if typewriter.get_untracked() {
+                Some(y - viewport * 0.42)
+            } else if y < offset + 48.0 {
+                Some(y - 48.0)
+            } else if y > offset + viewport - 48.0 {
+                Some(y - viewport + 48.0)
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                editor_scroll.scroll_to(point(px(0.0), px(target.max(0.0))), false);
+            }
+        }
+    });
+
+    let scroll_for_change = scroll_caret.clone();
     let on_change: Rc<dyn Fn(&RichEditorChange)> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -1772,6 +1807,10 @@ pub fn App() -> impl IntoElement {
             dirty.set(true);
             revision.update(|r| *r += 1);
             let seq = revision.get_untracked();
+            {
+                let scroll_caret = scroll_for_change.clone();
+                set_timeout(Duration::from_millis(16), move || scroll_caret());
+            }
             // 统计/大纲/查找都扫全文；120ms 防抖，避免每次按键都 O(n)。
             {
                 let refresh = refresh.clone();
@@ -1897,6 +1936,14 @@ pub fn App() -> impl IntoElement {
                 .child(bar_button("保存", {
                     let save = save.clone();
                     move || save()
+                }))
+                .child(toggle_button("专注", focus_mode, {
+                    let toggle_focus = toggle_focus.clone();
+                    move || toggle_focus()
+                }))
+                .child(toggle_button("打字机", typewriter, {
+                    let toggle_typewriter = toggle_typewriter.clone();
+                    move || toggle_typewriter()
                 }))
                 .child(bar_button("查找", {
                     let open_find = open_find.clone();
@@ -2072,7 +2119,7 @@ pub fn App() -> impl IntoElement {
                                                 let on_source_change = on_source_change.clone();
                                                 let open_ai = open_ai.clone();
                                                 let doc_for_selection = doc.clone();
-                                                let scroll_for_selection = editor_scroll;
+                                                let scroll_caret = scroll_caret.clone();
                                                 let refresh_for_drop = refresh.clone();
                                                 let message_for_drop = message;
                                                 move || {
@@ -2247,7 +2294,8 @@ pub fn App() -> impl IntoElement {
                                                                 }
                                                             }
                                                         })
-                                                        .on_selection_change(
+                                                        .on_selection_change({
+                                                            let scroll_for_selection = scroll_caret.clone();
                                                             move |sel: &RichEditorSelection| {
                                                                 let state = doc_for_selection
                                                                     .borrow()
@@ -2271,47 +2319,12 @@ pub fn App() -> impl IntoElement {
                                                                     empty: sel.empty,
                                                                     text,
                                                                 });
-                                                                if let Some(bounds) =
-                                                                    doc_for_selection
-                                                                        .borrow()
-                                                                        .session
-                                                                        .coords_at_pos(
-                                                                            sel.head as usize,
-                                                                        )
-                                                                {
-                                                                    let y = bounds.origin.y.0;
-                                                                    let viewport = scroll_viewport
-                                                                        .get_untracked()
-                                                                        .max(200.0);
-                                                                    let offset = scroll_offset
-                                                                        .get_untracked();
-                                                                    let target = if typewriter
-                                                                        .get_untracked()
-                                                                    {
-                                                                        Some(y - viewport * 0.42)
-                                                                    } else if y < offset + 48.0 {
-                                                                        Some(y - 48.0)
-                                                                    } else if y > offset + viewport
-                                                                        - 48.0
-                                                                    {
-                                                                        Some(y - viewport + 48.0)
-                                                                    } else {
-                                                                        None
-                                                                    };
-                                                                    if let Some(target) = target {
-                                                                        scroll_for_selection
-                                                                            .scroll_to(
-                                                                                point(
-                                                                                    px(0.0),
-                                                                                    px(target
-                                                                                        .max(0.0)),
-                                                                                ),
-                                                                                false,
-                                                                            );
-                                                                    }
-                                                                }
-                                                            },
-                                                        )
+                                                                let scroll_for_selection = scroll_for_selection.clone();
+                                                                set_timeout(Duration::from_millis(16), move || {
+                                                                    scroll_for_selection();
+                                                                });
+                                                            }
+                                                        })
                                                         .bubble_menu(dynamic(move || {
                                                             if selection.get().empty {
                                                                 return view().into_element();
@@ -2338,7 +2351,18 @@ pub fn App() -> impl IntoElement {
                                                 }
                                             }),
                                         ),
-                                    ),
+                                    )
+                                    .child(dynamic(move || {
+                                        if typewriter.get() {
+                                            view()
+                                                .h(move || {
+                                                    px((scroll_viewport.get() * 1.2).max(360.0))
+                                                })
+                                                .into_element()
+                                        } else {
+                                            view().into_element()
+                                        }
+                                    })),
                                 ),
                         ),
                 ),
@@ -3260,6 +3284,37 @@ fn field_row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
         .child(view().flex_1().child(field))
 }
 
+fn toggle_button(
+    label: impl Into<SharedString>,
+    active: Signal<bool>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    view().window_drag(false).child(
+        button()
+            .px(px(9.0))
+            .py(px(4.0))
+            .mr(px(2.0))
+            .rounded(px(5.0))
+            .bg(move || {
+                if active.get() {
+                    theme().accent
+                } else {
+                    theme().card
+                }
+            })
+            .hover(|s| s.bg(move || theme().accent.opacity(0.7)))
+            .on_press(on_press)
+            .child(text(label).text_size(px(12.0)).text_color(move || {
+                if active.get() {
+                    theme().foreground
+                } else {
+                    theme().muted_foreground
+                }
+            })),
+    )
+}
+
 fn bar_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> impl IntoElement {
     let label: SharedString = label.into();
     view().window_drag(false).child(
@@ -3432,11 +3487,11 @@ fn source_editor_classes() -> EditorClasses {
 
 fn editor_classes(focus: bool, font_size: f32) -> RichEditorClasses {
     let mut classes = RichEditorClasses::default();
-    let dim = if focus { " opacity-40" } else { "" };
+    let dim = if focus { " opacity-60" } else { "" };
     classes.content = Some("px-10 py-10".into());
     classes.root = Some(format!("text-[{font_size}px] leading-[1.75]").into());
     classes.placeholder = Some("text-muted-foreground".into());
-    classes.focused_node = Some("opacity-100".into());
+    classes.focused_node = Some("opacity-100!".into());
     let mut nodes = BTreeMap::new();
     nodes.insert(
         "paragraph".into(),
@@ -3470,16 +3525,16 @@ fn editor_classes(focus: bool, font_size: f32) -> RichEditorClasses {
         "blockquote".into(),
         format!("border-l-2 border-border pl-4 text-muted-foreground my-4{dim}"),
     );
-    nodes.insert("bulletList".into(), format!("pl-6 my-2{dim}"));
-    nodes.insert("orderedList".into(), format!("pl-6 my-2{dim}"));
-    nodes.insert("listItem".into(), format!("my-1{dim}"));
+    nodes.insert("bulletList".into(), "pl-6 my-2".into());
+    nodes.insert("orderedList".into(), "pl-6 my-2".into());
+    nodes.insert("listItem".into(), "my-1".into());
     nodes.insert(
         "codeBlock".into(),
         format!("font-mono text-sm bg-muted rounded-md p-4 my-4{dim}"),
     );
     nodes.insert("horizontalRule".into(), format!("my-6{dim}"));
     nodes.insert("image".into(), format!("my-4 rounded-md{dim}"));
-    nodes.insert("table".into(), format!("my-4 w-full border-collapse{dim}"));
+    nodes.insert("table".into(), "my-4 w-full border-collapse".into());
     nodes.insert("tableRow".into(), "border-b border-border".into());
     nodes.insert("tableCell".into(), "border border-border px-3 py-2".into());
     nodes.insert(
