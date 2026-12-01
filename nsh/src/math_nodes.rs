@@ -1,6 +1,8 @@
 //! `$...$` 与 `$$...$$`：解析成自定义 atom 节点，用 RaTeX 画成 canvas；
 //! 保存时还原成 TeX 源码。编辑公式请用源码模式（⌘/）。
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use nsh_base::rich_editor::{
     extensions::Extension,
     model::{AttrSpec, Node, NodeSpec},
@@ -8,6 +10,16 @@ use nsh_base::rich_editor::{
 };
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
+
+static BASE_SIZE: AtomicU32 = AtomicU32::new(18.0f32.to_bits());
+
+pub fn set_base_size(size: f32) {
+    BASE_SIZE.store(size.to_bits(), Ordering::Relaxed);
+}
+
+fn base_size() -> f32 {
+    f32::from_bits(BASE_SIZE.load(Ordering::Relaxed))
+}
 
 const INLINE: &str = "mathInline";
 const BLOCK: &str = "mathBlock";
@@ -60,9 +72,15 @@ fn math_element(node: &Node, display: bool) -> AnyElement {
         .get("tex")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if let Some(formula) =
-        crate::math_render::formula(tex, display, if display { 22.0 } else { 18.0 })
-    {
+    if let Some(formula) = crate::math_render::formula(
+        tex,
+        display,
+        if display {
+            base_size() * 1.25
+        } else {
+            base_size()
+        },
+    ) {
         return if display {
             view()
                 .w_full()

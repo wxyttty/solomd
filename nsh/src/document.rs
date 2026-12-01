@@ -399,6 +399,17 @@ impl Document {
         Ok(())
     }
 
+    /// 在当前选区插入一个 3×3 GFM 表格。
+    pub fn insert_table(&mut self) -> Result<(), String> {
+        let state = self.session.state();
+        let selection = state.selection();
+        self.replace_selection(
+            selection.from(),
+            selection.to(),
+            "| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |\n",
+        )
+    }
+
     /// 在当前选区插入 `[toc]` 目录块。
     pub fn insert_toc(&mut self) -> Result<(), String> {
         let json = serde_json::json!([{ "type": "toc" }]);
@@ -753,6 +764,15 @@ mod tests {
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("本地"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inserts_a_gfm_table() {
+        let mut doc = Document::new();
+        doc.insert_table().unwrap();
+        let saved = doc.current_markdown().unwrap();
+        assert!(saved.contains("| 列 1 |"));
+        assert!(saved.contains("| --- |"));
     }
 
     #[test]

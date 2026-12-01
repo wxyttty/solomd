@@ -74,6 +74,7 @@ pub fn App() -> impl IntoElement {
         _ => Appearance::System,
     });
     apply_theme(&settings.borrow().theme);
+    crate::math_nodes::set_base_size(settings.borrow().font_size);
     let initial = INITIAL_PATH.get().cloned().flatten();
     let (initial_doc, initial_error) = match &initial {
         Some(path) => match Document::open(path) {
@@ -578,6 +579,18 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let insert_table: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || match doc.borrow_mut().insert_table() {
+            Ok(()) => {
+                refresh();
+                doc.borrow().session.focus();
+            }
+            Err(error) => message.set(Some(error)),
+        }
+    });
+
     let insert_image: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -670,6 +683,7 @@ pub fn App() -> impl IntoElement {
         let settings = settings.clone();
         move |value: f32| {
             font_size.set(value);
+            crate::math_nodes::set_base_size(value);
             settings.borrow_mut().font_size = value;
             settings.borrow().save();
         }
@@ -1165,6 +1179,7 @@ pub fn App() -> impl IntoElement {
         let paste_plain = paste_plain.clone();
         let insert_toc = insert_toc.clone();
         let insert_image = insert_image.clone();
+        let insert_table = insert_table.clone();
         set_application_menu(Some(vec![
             MenuItem::submenu(
                 "文件",
@@ -1236,6 +1251,7 @@ pub fn App() -> impl IntoElement {
                 "插入",
                 vec![
                     MenuItem::new("图片…").on_select(move || insert_image()),
+                    MenuItem::new("表格").on_select(move || insert_table()),
                     MenuItem::new("目录").on_select(move || insert_toc()),
                 ],
             ),
@@ -1360,6 +1376,19 @@ pub fn App() -> impl IntoElement {
         move |_| toggle_source()
     });
 
+    on_key("escape", {
+        let close_find = close_find.clone();
+        move |_| {
+            if quick_open.get_untracked() {
+                quick_open.set(false);
+            } else if ai_open.get_untracked() || ai_settings_open.get_untracked() {
+                ai_open.set(false);
+                ai_settings_open.set(false);
+            } else if find_open.get_untracked() {
+                close_find();
+            }
+        }
+    });
     on_key("mod+p", {
         let open_quick = open_quick.clone();
         move |_| open_quick()
