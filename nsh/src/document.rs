@@ -94,6 +94,7 @@ impl Document {
             kit::starter_kit(),
             kit::table_kit(),
             crate::mermaid::extension(),
+            crate::toc::extension(),
         ])
         .expect("starter kit");
         let schema = manager.schema().clone();
@@ -105,7 +106,7 @@ impl Document {
             dirty: false,
             session: EditorSession::new(
                 empty_state(&schema, &plugins),
-                crate::mermaid::node_views(),
+                crate::mermaid::node_views().with("toc", Arc::new(crate::toc::TocView)),
             ),
             source_override: None,
             front_matter: String::new(),
@@ -215,6 +216,7 @@ impl Document {
                 self.session.state().doc(),
             )?)
             .map_err(|e| format!("Markdown 序列化失败：{e}"))?;
+        let body = crate::toc::restore_marker(&body);
         let body = match self.path.as_deref().and_then(Path::parent) {
             Some(dir) => relativize_image_paths(&body, dir),
             None => body,

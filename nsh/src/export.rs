@@ -118,9 +118,13 @@ fn which(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Markdown 文件 → PDF。优先 pandoc + typst（本机已验证中文可渲染），
-/// 其次 pandoc 的默认引擎。
-pub fn export_pdf(markdown_path: &Path, pdf_path: &Path) -> Result<(), String> {
+/// Markdown 文件 → 目标格式。PDF 优先 pandoc + typst（中文已验证），
+/// docx / epub / latex 由 pandoc 直接写。
+pub fn export_document(
+    markdown_path: &Path,
+    target_path: &Path,
+    format: &str,
+) -> Result<(), String> {
     let pandoc = pandoc_path()
         .ok_or_else(|| "未找到 pandoc。安装后可用：brew install pandoc typst".to_string())?;
     let resource = markdown_path
@@ -131,12 +135,16 @@ pub fn export_pdf(markdown_path: &Path, pdf_path: &Path) -> Result<(), String> {
     command
         .arg(markdown_path)
         .arg("-o")
-        .arg(pdf_path)
+        .arg(target_path)
         .arg("--resource-path")
         .arg(&resource)
         .arg("--standalone");
-    if which("typst").is_some() {
-        command.arg("--pdf-engine=typst");
+    if format == "pdf" {
+        if which("typst").is_some() {
+            command.arg("--pdf-engine=typst");
+        }
+    } else {
+        command.arg("-t").arg(format);
     }
     let output = command
         .output()
@@ -148,6 +156,25 @@ pub fn export_pdf(markdown_path: &Path, pdf_path: &Path) -> Result<(), String> {
         "pandoc 导出失败：{}",
         String::from_utf8_lossy(&output.stderr).trim()
     ))
+}
+
+pub fn export_pdf(markdown_path: &Path, pdf_path: &Path) -> Result<(), String> {
+    export_document(markdown_path, pdf_path, "pdf")
+}
+
+#[cfg(test)]
+pub fn export_docx(markdown_path: &Path, docx_path: &Path) -> Result<(), String> {
+    export_document(markdown_path, docx_path, "docx")
+}
+
+#[cfg(test)]
+pub fn export_epub(markdown_path: &Path, epub_path: &Path) -> Result<(), String> {
+    export_document(markdown_path, epub_path, "epub")
+}
+
+#[cfg(test)]
+pub fn export_latex(markdown_path: &Path, latex_path: &Path) -> Result<(), String> {
+    export_document(markdown_path, latex_path, "latex")
 }
 
 #[cfg(test)]
@@ -193,6 +220,33 @@ mod tests {
         );
         assert!(html.contains("<table>"));
         assert!(html.contains("type=\"checkbox\""));
+    }
+
+    #[test]
+    fn docx_and_epub_export_when_pandoc_exists() {
+        if pandoc_path().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("solomd-docx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("doc.md");
+        std::fs::write(&md, "# 标题\n\n中文正文。\n").unwrap();
+        let docx = dir.join("doc.docx");
+        export_docx(&md, &docx).unwrap();
+        assert!(std::fs::read(&docx).unwrap().starts_with(b"PK"));
+
+        let epub = dir.join("doc.epub");
+        export_epub(&md, &epub).unwrap();
+        assert!(std::fs::read(&epub).unwrap().starts_with(b"PK"));
+
+        let latex = dir.join("doc.tex");
+        export_latex(&md, &latex).unwrap();
+        assert!(
+            std::fs::read_to_string(&latex)
+                .unwrap()
+                .contains("中文正文")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

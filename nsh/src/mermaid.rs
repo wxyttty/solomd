@@ -92,6 +92,7 @@ pub fn from_markdown(schema: &Schema, body: &str) -> Result<Node, String> {
         .map_err(|e| format!("Markdown 解析失败：{e}"))?;
     let mut json = doc.to_json();
     rewrite_blocks(&mut json, true);
+    crate::toc::rewrite_blocks(&mut json, true);
     schema
         .node_from_json(&json)
         .map_err(|e| format!("文档结构转换失败：{e}"))
@@ -101,6 +102,7 @@ pub fn from_markdown(schema: &Schema, body: &str) -> Result<Node, String> {
 pub fn to_markdown(schema: &Schema, doc: &Node) -> Result<Node, String> {
     let mut json = doc.to_json();
     rewrite_blocks(&mut json, false);
+    crate::toc::rewrite_blocks(&mut json, false);
     schema
         .node_from_json(&json)
         .map_err(|e| format!("文档结构转换失败：{e}"))

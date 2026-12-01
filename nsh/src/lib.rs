@@ -10,6 +10,7 @@ mod find;
 mod highlight;
 mod mermaid;
 pub mod settings;
+mod toc;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -426,6 +427,17 @@ pub fn App() -> impl IntoElement {
             });
         }
     });
+
+    let export_docx = pandoc_export(doc.clone(), message, export_running, "docx", "docx", "Word");
+    let export_epub = pandoc_export(doc.clone(), message, export_running, "epub", "epub", "ePub");
+    let export_latex = pandoc_export(
+        doc.clone(),
+        message,
+        export_running,
+        "latex",
+        "tex",
+        "LaTeX",
+    );
 
     let save: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
@@ -1090,6 +1102,9 @@ pub fn App() -> impl IntoElement {
         let save_as_dialog = save_as_dialog.clone();
         let export_html = export_html.clone();
         let export_pdf = export_pdf.clone();
+        let export_docx = export_docx.clone();
+        let export_epub = export_epub.clone();
+        let export_latex = export_latex.clone();
         let new_doc = new_doc.clone();
         let new_window = new_window.clone();
         let reload_doc = reload_doc.clone();
@@ -1135,6 +1150,9 @@ pub fn App() -> impl IntoElement {
                     MenuItem::separator(),
                     MenuItem::new("导出 HTML…").on_select(move || export_html()),
                     MenuItem::new("导出 PDF…").on_select(move || export_pdf()),
+                    MenuItem::new("导出 Word…").on_select(move || export_docx()),
+                    MenuItem::new("导出 ePub…").on_select(move || export_epub()),
+                    MenuItem::new("导出 LaTeX…").on_select(move || export_latex()),
                     MenuItem::separator(),
                     MenuItem::role(MenuRole::Quit),
                 ],
@@ -2415,6 +2433,71 @@ fn apply_theme(name: &str) -> bool {
             false
         }
     }
+}
+
+fn pandoc_export(
+    doc: Rc<RefCell<Document>>,
+    message: Signal<Option<String>>,
+    export_running: Signal<bool>,
+    format: &'static str,
+    extension: &'static str,
+    label: &'static str,
+) -> Rc<dyn Fn()> {
+    Rc::new(move || {
+        if export_running.get() {
+            return;
+        }
+        let (markdown, source_path) = {
+            let doc = doc.borrow();
+            let markdown = match doc.current_markdown() {
+                Ok(markdown) => markdown,
+                Err(error) => {
+                    message.set(Some(error));
+                    return;
+                }
+            };
+            (markdown, doc.path.clone())
+        };
+        let Some(source_path) = source_path else {
+            message.set(Some("先保存文档，再导出".into()));
+            return;
+        };
+        let stem = source_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名".into());
+        let picked = pick_save_path(
+            SaveDialog::new()
+                .file_name(format!("{stem}.{extension}"))
+                .filter(FileFilter::new(label, [extension])),
+        );
+        spawn(async move {
+            let Ok(Some(path)) = picked.await else {
+                return;
+            };
+            export_running.set(true);
+            message.set(Some(format!("正在导出 {label}…")));
+            let target = path.clone();
+            let result = nsh_core::element::blocking(move || {
+                let dir = source_path.parent().unwrap_or_else(|| Path::new("."));
+                let temp = dir.join(format!(".solomd-export-{}.md", std::process::id()));
+                if let Err(error) = std::fs::write(&temp, markdown) {
+                    return Err(format!("写入临时文件失败：{error}"));
+                }
+                let result = crate::export::export_document(&temp, &target, format);
+                let _ = std::fs::remove_file(&temp);
+                result
+            })
+            .await
+            .map_err(|error| format!("导出任务失败：{error}"))
+            .and_then(|result| result);
+            export_running.set(false);
+            match result {
+                Ok(()) => message.set(Some(format!("已导出 {label}：{}", path.display()))),
+                Err(error) => message.set(Some(error)),
+            }
+        });
+    })
 }
 
 fn modified_at(path: &Path) -> Option<std::time::SystemTime> {
