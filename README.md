@@ -46,7 +46,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` is a Rust app on NSH 0.7.2. `cargo run` starts the macOS backend during development. Packaging needs the `nsh` CLI. PDF/Word/ePub/LaTeX export needs `pandoc`, and PDF also needs `typst` (`brew install pandoc typst`); without them only the export action fails, editing is unaffected.
+`nsh/` is a Rust app on NSH 0.7.2. `cargo run` starts the macOS backend during development. The `nsh` 0.7.2 CLI is installed; `nsh check` and `nsh build` are verified. PDF/Word/ePub/LaTeX export needs `pandoc`, and PDF also needs `typst` (`brew install pandoc typst`); without them only the export action fails, editing is unaffected.
 
 ```sh
 nsh package --target macos
@@ -59,7 +59,7 @@ nsh package --target macos
 3. Select text and press the floating “AI writing” button.
 4. Before the first AI request, fill in provider, base URL, model, and API key in AI settings.
 5. `⌘⇧1` opens recent files and the outline; `⌘/` switches source mode.
-6. `⌘F` finds and replaces; `⌘P` opens recent files; `⌘T` opens a new tab; the File menu exports HTML/PDF/Word/ePub/LaTeX.
+6. `⌘F` finds and replaces; `⌘P` opens recent files; `⌘T` opens a tab and `⌘W` closes it; the File menu exports HTML/PDF/Word/ePub/LaTeX.
 7. The View menu sets reading width, body font size, appearance, focus mode, and typewriter mode.
 
 ## Design choices

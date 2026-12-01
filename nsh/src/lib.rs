@@ -1360,6 +1360,7 @@ pub fn App() -> impl IntoElement {
         let export_latex = export_latex.clone();
         let print_preview = print_preview.clone();
         let new_doc = new_doc.clone();
+        let close_active_tab = close_active_tab.clone();
         let reload_doc = reload_doc.clone();
         let toggle_sidebar = toggle_sidebar.clone();
         let toggle_source = toggle_source.clone();
@@ -1398,6 +1399,9 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("新建标签页")
                         .shortcut("mod+n")
                         .on_select(move || new_doc()),
+                    MenuItem::new("关闭标签页")
+                        .shortcut("mod+w")
+                        .on_select(move || close_active_tab()),
                     MenuItem::new("打开…")
                         .shortcut("mod+o")
                         .on_select(move || open_dialog()),
@@ -1599,6 +1603,10 @@ pub fn App() -> impl IntoElement {
         let new_doc = new_doc.clone();
         move |_| new_doc()
     });
+    on_key("mod+w", {
+        let close_active_tab = close_active_tab.clone();
+        move |_| close_active_tab()
+    });
     on_key("mod+shift+1", {
         let toggle_sidebar = toggle_sidebar.clone();
         move |_| toggle_sidebar()
@@ -1611,7 +1619,9 @@ pub fn App() -> impl IntoElement {
     on_key("escape", {
         let close_find = close_find.clone();
         move |_| {
-            if quick_open.get_untracked() {
+            if lightbox.get_untracked().is_some() {
+                lightbox.set(None);
+            } else if quick_open.get_untracked() {
                 quick_open.set(false);
             } else if ai_open.get_untracked() || ai_settings_open.get_untracked() {
                 ai_open.set(false);

@@ -46,7 +46,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` 是 NSH 0.7.2 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；打包时需要 `nsh` CLI。PDF/Word/ePub/LaTeX 导出需要 `pandoc`，PDF 还需要 `typst`（`brew install pandoc typst`）；未安装时只会报错，不影响编辑。
+`nsh/` 是 NSH 0.7.2 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；已安装 `nsh` 0.7.2 CLI，`nsh check` 与 `nsh build` 已验证。PDF/Word/ePub/LaTeX 导出需要 `pandoc`，PDF 还需要 `typst`（`brew install pandoc typst`）；未安装时只会报错，不影响编辑。
 
 ```sh
 nsh package --target macos
@@ -59,7 +59,7 @@ nsh package --target macos
 3. 选中一段文字，点浮出的「AI 写作」，选择动作。
 4. 首次使用 AI 前，在 AI 设置里填 provider、base URL、模型和 API key。
 5. `⌘⇧1` 打开最近文件与大纲；`⌘/` 切换源码模式。
-6. `⌘F` 查找替换，`⌘P` 快速打开最近文件，`⌘T` 新建标签页；文件菜单可导出 HTML/PDF/Word/ePub/LaTeX。
+6. `⌘F` 查找替换，`⌘P` 快速打开最近文件，`⌘T` 新建标签页，`⌘W` 关闭标签页；文件菜单可导出 HTML/PDF/Word/ePub/LaTeX。
 7. 查看菜单可调阅读宽度、正文字号、外观、专注模式与打字机模式。
 
 ## 设计取舍
