@@ -10,7 +10,7 @@
   "theme": "theme.json",
   "icon": "assets/icon.png",
   "singleInstance": true,
-  "features": ["rich-editor", "editor", "highlight", "shader"],
+  "features": ["rich-editor", "editor", "highlight", "shader", "svg", "math"],
   "window": {
     "defaultSize": { "width": 1100, "height": 760 },
     "titleBar": { "style": "hidden" }

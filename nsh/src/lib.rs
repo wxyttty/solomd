@@ -599,6 +599,8 @@ pub fn App() -> impl IntoElement {
     let table_column_after = table_command(doc.clone(), message, refresh.clone(), "addColumnAfter");
     let table_delete_column = table_command(doc.clone(), message, refresh.clone(), "deleteColumn");
     let table_header = table_command(doc.clone(), message, refresh.clone(), "toggleHeaderRow");
+    let table_merge = table_command(doc.clone(), message, refresh.clone(), "mergeCells");
+    let table_split = table_command(doc.clone(), message, refresh.clone(), "splitCell");
     let table_delete = table_command(doc.clone(), message, refresh.clone(), "deleteTable");
 
     let insert_image: Rc<dyn Fn()> = Rc::new({
@@ -1197,6 +1199,8 @@ pub fn App() -> impl IntoElement {
         let table_column_after = table_column_after.clone();
         let table_delete_column = table_delete_column.clone();
         let table_header = table_header.clone();
+        let table_merge = table_merge.clone();
+        let table_split = table_split.clone();
         let table_delete = table_delete.clone();
         set_application_menu(Some(vec![
             MenuItem::submenu(
@@ -1285,6 +1289,8 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("删除列").on_select(move || table_delete_column()),
                     MenuItem::separator(),
                     MenuItem::new("切换表头行").on_select(move || table_header()),
+                    MenuItem::new("合并单元格").on_select(move || table_merge()),
+                    MenuItem::new("拆分单元格").on_select(move || table_split()),
                     MenuItem::new("删除表格").on_select(move || table_delete()),
                 ],
             ),
@@ -2795,6 +2801,14 @@ fn bar_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> 
     )
 }
 
+fn sidebar_empty(label: &'static str) -> View {
+    view().px(px(8.0)).py(px(4.0)).child(
+        text(label)
+            .text_size(px(11.0))
+            .text_color(move || theme().muted_foreground),
+    )
+}
+
 fn sidebar_view(
     outline: Signal<Vec<OutlineItem>>,
     recent: Signal<Vec<String>>,
@@ -2804,8 +2818,11 @@ fn sidebar_view(
 ) -> impl IntoElement {
     let doc = doc_path;
     let outline_rows = move || {
-        outline
-            .get()
+        let items = outline.get();
+        if items.is_empty() {
+            return vec![sidebar_empty("没有标题")];
+        }
+        items
             .into_iter()
             .map(|item| {
                 let indent = px(6.0 + f32::from(item.level.saturating_sub(1)) * 12.0);
@@ -2828,8 +2845,11 @@ fn sidebar_view(
     };
     let recent_rows = move || {
         let current = doc.get();
-        recent
-            .get()
+        let paths = recent.get();
+        if paths.is_empty() {
+            return vec![sidebar_empty("没有最近文件")];
+        }
+        paths
             .into_iter()
             .take(10)
             .map(|p| {

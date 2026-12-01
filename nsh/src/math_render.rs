@@ -286,11 +286,12 @@ fn render(formula: &Formula, size: f32, display: bool) -> AnyElement {
     let width = list.width as f32 * size;
     let height = (above + below) as f32 * size;
     let painter = draw(list, size, top);
-    canvas(painter)
-        .w(px(width))
-        .h(px(height))
-        .flex_none()
-        .into_element()
+    let canvas = canvas(painter).w(px(width)).h(px(height)).flex_none();
+    if display {
+        canvas.into_element()
+    } else {
+        canvas.align_middle().into_element()
+    }
 }
 
 /// `tex` typeset and drawn at `size` points per em; `None` if RaTeX cannot

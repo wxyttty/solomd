@@ -792,7 +792,20 @@ mod tests {
     fn table_commands_are_registered() {
         let mut doc = Document::new();
         doc.insert_table().unwrap();
-        assert!(doc.run_command("addRowAfter").is_ok());
+        for name in [
+            "addRowBefore",
+            "addRowAfter",
+            "deleteRow",
+            "addColumnBefore",
+            "addColumnAfter",
+            "deleteColumn",
+            "deleteTable",
+            "toggleHeaderRow",
+            "mergeCells",
+            "splitCell",
+        ] {
+            assert!(doc.run_command(name).is_ok(), "{name}");
+        }
     }
 
     #[test]
