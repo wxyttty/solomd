@@ -7,6 +7,7 @@ mod ai;
 mod document;
 mod export;
 mod find;
+mod footnote;
 mod highlight;
 mod math_nodes;
 mod math_render;

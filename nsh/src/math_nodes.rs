@@ -265,6 +265,19 @@ mod tests {
     }
 
     #[test]
+    fn multiline_block_math_becomes_a_math_block() {
+        let schema = schema();
+        let body = "$$\n\\frac{1}{2}\n$$\n";
+        let doc = crate::mermaid::from_markdown(&schema, body).unwrap();
+        let json = doc.to_json().to_string();
+        assert!(json.contains("mathBlock"), "{json}");
+        let back = crate::mermaid::to_markdown(&schema, &doc).unwrap();
+        let markdown = MarkdownFormat::default().serialize(&back).unwrap();
+        assert!(markdown.contains("$$"));
+        assert!(markdown.contains("frac"));
+    }
+
+    #[test]
     fn inline_and_block_math_round_trip() {
         let schema = schema();
         let body = "行内 $x^2$ 公式\n\n$$\\frac{1}{2}$$\n";

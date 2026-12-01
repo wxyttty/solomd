@@ -97,6 +97,7 @@ impl Document {
             crate::toc::extension(),
         ];
         extensions.extend(crate::math_nodes::extensions());
+        extensions.extend(crate::footnote::extensions());
         let manager = ExtensionManager::with_core(extensions).expect("starter kit");
         let schema = manager.schema().clone();
         let mut plugins = manager.plugins();
@@ -110,7 +111,9 @@ impl Document {
                 crate::mermaid::node_views()
                     .with("toc", Arc::new(crate::toc::TocView))
                     .with("mathInline", Arc::new(crate::math_nodes::MathInlineView))
-                    .with("mathBlock", Arc::new(crate::math_nodes::MathBlockView)),
+                    .with("mathBlock", Arc::new(crate::math_nodes::MathBlockView))
+                    .with("footnoteRef", Arc::new(crate::footnote::RefView))
+                    .with("footnoteDef", Arc::new(crate::footnote::DefView)),
             ),
             source_override: None,
             front_matter: String::new(),
@@ -198,7 +201,9 @@ impl Document {
     }
 
     fn build_state(&self, body: &str) -> Result<EditorState, String> {
-        let parsed = crate::mermaid::from_markdown(&self.schema, body)?;
+        let (body, footnotes) = crate::footnote::protect(body);
+        let parsed = crate::mermaid::from_markdown(&self.schema, &body)?;
+        let parsed = crate::footnote::attach(&self.schema, parsed, &footnotes)?;
         let mut plugins = markdown(Default::default());
         plugins.extend(self.plugins.iter().cloned());
         EditorState::create(
@@ -221,6 +226,7 @@ impl Document {
             )?)
             .map_err(|e| format!("Markdown 序列化失败：{e}"))?;
         let body = crate::toc::restore_marker(&body);
+        let body = crate::footnote::restore_markdown(&body);
         let body = match self.path.as_deref().and_then(Path::parent) {
             Some(dir) => relativize_image_paths(&body, dir),
             None => body,
@@ -777,6 +783,15 @@ mod tests {
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("本地"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn footnotes_round_trip() {
+        let mut doc = Document::new();
+        doc.apply_text(None, "Text[^1]\n\n[^1]: note\n".into())
+            .unwrap();
+        let saved = doc.current_markdown().unwrap();
+        assert!(saved.contains("[^1]: note"), "{saved:?}");
     }
 
     #[test]
