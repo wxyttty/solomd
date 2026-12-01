@@ -3,11 +3,22 @@
 //! 导出读的是磁盘上的 Markdown（含未保存编辑时由调用方先写临时文件），
 //! 因此导出结果与文件内容一致，不依赖编辑器内部结构。
 
+use base64::Engine;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// 把 Markdown 转成独立 HTML：内联样式、代码高亮、表格、任务列表。
+#[cfg(test)]
 pub fn markdown_to_html(markdown: &str, title: &str, dark: bool) -> String {
+    markdown_to_html_with_base(markdown, title, dark, None)
+}
+
+pub fn markdown_to_html_with_base(
+    markdown: &str,
+    title: &str,
+    dark: bool,
+    base: Option<&Path>,
+) -> String {
     let body =
         markdown::to_html_with_options(strip_front_matter(markdown), &markdown::Options::gfm())
             .unwrap_or_else(|error| format!("<pre>Markdown 解析失败：{error}</pre>"));
@@ -21,7 +32,7 @@ pub fn markdown_to_html(markdown: &str, title: &str, dark: bool) -> String {
         )
     };
     let escaped = escape_html(title);
-    format!(
+    let html = format!(
         r#"<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -63,7 +74,8 @@ input[type="checkbox"] {{ margin-right: 0.5em; }}
 </body>
 </html>
 "#
-    )
+    );
+    embed_images(&html, base)
 }
 
 /// 去掉 YAML front matter：HTML 正文不显示元数据。
@@ -91,10 +103,83 @@ fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// 写 HTML 到 `path`。
-pub fn write_html(path: &Path, markdown: &str, title: &str, dark: bool) -> Result<(), String> {
-    let html = markdown_to_html(markdown, title, dark);
+/// 写 HTML 到 `path`；`base` 用来把本地图片嵌成 data URI，导出的 HTML 可单独复制。
+pub fn write_html(
+    path: &Path,
+    markdown: &str,
+    title: &str,
+    dark: bool,
+    base: Option<&Path>,
+) -> Result<(), String> {
+    let html = markdown_to_html_with_base(markdown, title, dark, base);
     std::fs::write(path, html).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
+}
+
+fn embed_images(html: &str, base: Option<&Path>) -> String {
+    let Some(base) = base else {
+        return html.to_string();
+    };
+    let Ok(pattern) = regex::Regex::new(r#"src="([^"]+)""#) else {
+        return html.to_string();
+    };
+    pattern
+        .replace_all(html, |captures: &regex::Captures| {
+            let src = &captures[1];
+            if src.starts_with("http://")
+                || src.starts_with("https://")
+                || src.starts_with("data:")
+                || src.starts_with('#')
+            {
+                return captures[0].to_string();
+            }
+            let decoded = percent_decode(src);
+            let path = if Path::new(&decoded).is_absolute() {
+                PathBuf::from(&decoded)
+            } else {
+                base.join(&decoded)
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                return captures[0].to_string();
+            };
+            let mime = mime_for_extension(path.extension().and_then(|e| e.to_str()).unwrap_or(""));
+            format!(
+                "src=\"data:{mime};base64,{}\"",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        })
+        .into_owned()
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn mime_for_extension(extension: &str) -> &'static str {
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        _ => "application/octet-stream",
+    }
 }
 
 /// 找 pandoc；没有时返回 `None`。
@@ -189,6 +274,16 @@ mod tests {
         assert!(html.contains("<code>代码</code>"));
         assert!(html.contains("--bg: #fbfaf7"));
         assert!(html.contains("<title>测试</title>"));
+    }
+
+    #[test]
+    fn html_embeds_local_images() {
+        let dir = std::env::temp_dir().join(format!("solomd-emb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("img.png"), b"png-bytes").unwrap();
+        let html = markdown_to_html_with_base("![图](img.png)\n", "t", false, Some(&dir));
+        assert!(html.contains("data:image/png;base64,"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

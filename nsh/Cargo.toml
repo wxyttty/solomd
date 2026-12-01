@@ -26,6 +26,7 @@ mermaid-rs-renderer = "0.3.1"
 syntect = { version = "5", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy", "default-themes"] }
 markdown = "1"
 regex = "1"
+base64 = "0.22"
 
 [profile.dev]
 debug = 1

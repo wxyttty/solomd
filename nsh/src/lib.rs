@@ -321,7 +321,7 @@ pub fn App() -> impl IntoElement {
             if export_running.get() {
                 return;
             }
-            let (markdown, stem) = {
+            let (markdown, stem, base_dir) = {
                 let doc = doc.borrow();
                 let markdown = match doc.current_markdown() {
                     Ok(markdown) => markdown,
@@ -336,7 +336,12 @@ pub fn App() -> impl IntoElement {
                     .and_then(|path| path.file_stem())
                     .map(|stem| stem.to_string_lossy().to_string())
                     .unwrap_or_else(|| "未命名".into());
-                (markdown, stem)
+                let base_dir = doc
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.parent())
+                    .map(Path::to_path_buf);
+                (markdown, stem, base_dir)
             };
             let picked = pick_save_path(
                 SaveDialog::new()
@@ -354,7 +359,7 @@ pub fn App() -> impl IntoElement {
                 let target = path.clone();
                 let title = stem.clone();
                 let result = nsh_core::element::blocking(move || {
-                    crate::export::write_html(&target, &markdown, &title, dark)
+                    crate::export::write_html(&target, &markdown, &title, dark, base_dir.as_deref())
                 })
                 .await
                 .map_err(|error| format!("导出任务失败：{error}"))
