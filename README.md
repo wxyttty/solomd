@@ -8,7 +8,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **WYSIWYG editing**: headings, paragraphs, emphasis, strike, inline code, links, quotes, ordered/unordered/task lists, code blocks, tables, images, and horizontal rules.
 - **Source mode**: `⌘/` switches between the rich document and raw Markdown. Front matter and line endings survive the round trip.
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
-- **Code and diagrams**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view, and source mode edits the fence; `[toc]` becomes a clickable outline.
+- **Code, diagrams, and math**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view; `[toc]` becomes a clickable outline; `$...$` and `$$...$$` render through RaTeX. Source mode edits fences and TeX source.
 - **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited, typewriter mode that keeps the caret line around 42% from the top, and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
 - **Export**: standalone themed HTML, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact.
 - **Multiple windows**: File → New Window starts an independent process, useful for two notes side by side.
@@ -78,6 +78,8 @@ nsh/
   src/export.rs   HTML export, pandoc/typst PDF export
   src/find.rs     in-document matches with UTF-16 positions
   src/toc.rs      `[toc]` outline atom and heading jumps
+  src/math_nodes.rs inline/block math nodes and Markdown round-trip
+  src/math_render.rs RaTeX layout and canvas drawing
   theme.json      warm paper theme (light/dark)
   nsh.json        app metadata, file types, packaging
 docs/adr/         architecture decisions
@@ -87,7 +89,7 @@ docs/adr/         architecture decisions
 
 - macOS is verified: compile, unit tests, UI tests, and a real window launch.
 - Windows/Linux are kept buildable in direction but are not verified yet.
-- Math (KaTeX/RaTeX), footnotes, and printing are later work; Mermaid fences are edited in source mode.
+- Footnotes and printing are later work; Mermaid and math are edited in source mode.
 
 ## License and credits
 

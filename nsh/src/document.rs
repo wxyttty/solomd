@@ -90,13 +90,14 @@ pub struct Document {
 
 impl Document {
     pub fn new() -> Self {
-        let manager = ExtensionManager::with_core(vec![
+        let mut extensions = vec![
             kit::starter_kit(),
             kit::table_kit(),
             crate::mermaid::extension(),
             crate::toc::extension(),
-        ])
-        .expect("starter kit");
+        ];
+        extensions.extend(crate::math_nodes::extensions());
+        let manager = ExtensionManager::with_core(extensions).expect("starter kit");
         let schema = manager.schema().clone();
         let mut plugins = manager.plugins();
         plugins.push(crate::highlight::plugin());
@@ -106,7 +107,10 @@ impl Document {
             dirty: false,
             session: EditorSession::new(
                 empty_state(&schema, &plugins),
-                crate::mermaid::node_views().with("toc", Arc::new(crate::toc::TocView)),
+                crate::mermaid::node_views()
+                    .with("toc", Arc::new(crate::toc::TocView))
+                    .with("mathInline", Arc::new(crate::math_nodes::MathInlineView))
+                    .with("mathBlock", Arc::new(crate::math_nodes::MathBlockView)),
             ),
             source_override: None,
             front_matter: String::new(),

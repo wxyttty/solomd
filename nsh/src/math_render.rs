@@ -1,0 +1,301 @@
+//! TeX formulas typeset by RaTeX (KaTeX's parser and layout, in Rust).
+//! Adapted from nsh-base `text_view/math.rs` (Apache-2.0/MIT) so the rich
+//! editor can render formulas without a TextView.
+//!
+//! [`typeset`] parses and lays out the TeX into RaTeX's display list
+//! (glyphs of KaTeX's fonts, rules and paths, placed in ems from the
+//! formula's top left); [`render`] draws it on a canvas, each glyph as its
+//! outline from the KaTeX fonts (`fonts/katex.pack.zst`, OFL; embedded in the
+//! native runtimes, the page's on the web: `formula.rs`), so a formula looks
+//! the same on every platform and needs no font installed.
+//! Glyphs and rules take the text's color (`currentColor`), but where the
+//! TeX sets one (`\color`). TeX RaTeX cannot read fails, and the view shows
+//! the TeX itself.
+
+use std::{collections::HashMap, sync::OnceLock};
+
+use nsh_core::{SvgPaint, element::Painter, prelude::*};
+use ratex_font::FontId;
+use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
+use ratex_types::{Color as TexColor, DisplayItem, DisplayList, MathStyle, PathCommand};
+
+/// A formula laid out, in ems.
+#[derive(Debug, Clone)]
+struct Formula {
+    list: DisplayList,
+}
+
+/// Parses and lays out `tex`; `display` for a block of its own (limits
+/// over operators, full-size fractions). `None` for TeX RaTeX cannot read.
+fn typeset(tex: &str, display: bool) -> Option<Formula> {
+    let nodes = ratex_parser::parse(tex).ok()?;
+    let options = LayoutOptions {
+        style: if display {
+            MathStyle::Display
+        } else {
+            MathStyle::Text
+        },
+        color: TexColor::BLACK,
+        ..LayoutOptions::default()
+    };
+    let root = layout(&nodes, &options);
+    validate_layout(&root).ok()?;
+    let list = to_display_list(&root);
+    (list.width.is_finite() && list.height.is_finite() && list.depth.is_finite())
+        .then_some(Formula { list })
+}
+
+/// The color an item is drawn in: the text's for the default (black),
+/// else the TeX's own.
+fn paint(p: Painter, color: &TexColor) -> Painter {
+    if *color == TexColor::BLACK {
+        p.fill_style_from_view(SvgPaint::CurrentColor)
+    } else {
+        p.fill_style(Hsla::from(Rgba {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+            a: color.a,
+        }))
+    }
+}
+
+/// The KaTeX fonts, in the order of `fonts/katex.pack.zst`.
+const FONTS: [(FontId, &str); 19] = [
+    (FontId::AmsRegular, "AMS-Regular"),
+    (FontId::CaligraphicRegular, "Caligraphic-Regular"),
+    (FontId::FrakturRegular, "Fraktur-Regular"),
+    (FontId::FrakturBold, "Fraktur-Bold"),
+    (FontId::MainBold, "Main-Bold"),
+    (FontId::MainBoldItalic, "Main-BoldItalic"),
+    (FontId::MainItalic, "Main-Italic"),
+    (FontId::MainRegular, "Main-Regular"),
+    (FontId::MathBoldItalic, "Math-BoldItalic"),
+    (FontId::MathItalic, "Math-Italic"),
+    (FontId::SansSerifBold, "SansSerif-Bold"),
+    (FontId::SansSerifItalic, "SansSerif-Italic"),
+    (FontId::SansSerifRegular, "SansSerif-Regular"),
+    (FontId::ScriptRegular, "Script-Regular"),
+    (FontId::Size1Regular, "Size1-Regular"),
+    (FontId::Size2Regular, "Size2-Regular"),
+    (FontId::Size3Regular, "Size3-Regular"),
+    (FontId::Size4Regular, "Size4-Regular"),
+    (FontId::TypewriterRegular, "Typewriter-Regular"),
+];
+
+/// The KaTeX fonts in one file ([`nsh_base::MATH_FONTS`]).
+fn pack() -> &'static [u8] {
+    nsh_base::MATH_FONTS
+}
+
+/// The KaTeX font a display list names, unpacked on the first formula.
+fn face(font: &str) -> Option<&'static ttf_parser::Face<'static>> {
+    static FACES: OnceLock<HashMap<FontId, ttf_parser::Face<'static>>> = OnceLock::new();
+    let faces = FACES.get_or_init(|| {
+        let Ok(pack) = zstd::decode_all(pack()) else {
+            eprintln!("[math] the KaTeX fonts do not unpack");
+            return HashMap::new();
+        };
+        // Faces borrow their bytes for good: one buffer, kept for the process.
+        let mut rest: &'static [u8] = Vec::leak(pack);
+        let mut faces = HashMap::new();
+        for (id, _) in FONTS {
+            let Some((len, tail)) = rest.split_first_chunk::<4>() else {
+                break;
+            };
+            let len = u32::from_le_bytes(*len) as usize;
+            let Some((bytes, tail)) = (len <= tail.len()).then(|| tail.split_at(len)) else {
+                break;
+            };
+            rest = tail;
+            if let Ok(face) = ttf_parser::Face::parse(bytes, 0) {
+                faces.insert(id, face);
+            }
+        }
+        faces
+    });
+    faces.get(&FontId::parse(font)?)
+}
+
+/// Records a glyph's outline as canvas path commands, from font units
+/// (y up) to points (y down) with `scale` points per unit.
+struct Outline {
+    p: Option<Painter>,
+    x: f32,
+    y: f32,
+    scale: f32,
+}
+
+impl Outline {
+    fn at(&self, x: f32, y: f32) -> Point<Points> {
+        point(px(self.x + x * self.scale), px(self.y - y * self.scale))
+    }
+
+    fn with(&mut self, f: impl FnOnce(Painter) -> Painter) {
+        let p = self.p.take().expect("painter");
+        self.p = Some(f(p));
+    }
+}
+
+impl ttf_parser::OutlineBuilder for Outline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let to = self.at(x, y);
+        self.with(|p| p.move_to(to.x.0, to.y.0));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let to = self.at(x, y);
+        self.with(|p| p.line_to(to.x.0, to.y.0));
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (c, to) = (self.at(x1, y1), self.at(x, y));
+        self.with(|p| p.quadratic_curve_to(c, to));
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (c1, c2, to) = (self.at(x1, y1), self.at(x2, y2), self.at(x, y));
+        self.with(|p| p.bezier_curve_to(c1, c2, to));
+    }
+
+    fn close(&mut self) {
+        self.with(Painter::close_path);
+    }
+}
+
+/// Draws `list` at `size` points per em, its top `top` points below the
+/// canvas's.
+fn draw(list: &DisplayList, size: f32, top: f32) -> Painter {
+    let mut p = Painter::new();
+    let pt = |v: f64| v as f32 * size;
+    for item in &list.items {
+        p = match item {
+            DisplayItem::GlyphPath {
+                x,
+                y,
+                scale,
+                font,
+                char_code,
+                color,
+            } => {
+                let Some(face) = face(font) else {
+                    continue;
+                };
+                let id = FontId::parse(font).unwrap_or(FontId::MainRegular);
+                let ch = ratex_font::katex_ttf_glyph_char(id, *char_code);
+                let Some(glyph) = face.glyph_index(ch) else {
+                    continue;
+                };
+                let units = f32::from(face.units_per_em());
+                let mut outline = Outline {
+                    p: Some(paint(p, color).begin_path()),
+                    x: pt(*x),
+                    y: top + pt(*y),
+                    scale: size * *scale as f32 / units,
+                };
+                face.outline_glyph(glyph, &mut outline);
+                outline.p.take().expect("painter").fill()
+            }
+            DisplayItem::Line {
+                x,
+                y,
+                width,
+                thickness,
+                color,
+                ..
+            } => {
+                // At least a hairline, centered on the rule's line.
+                let t = pt(*thickness).max(1.0);
+                paint(p, color).fill_rect(pt(*x), top + pt(*y) - t / 2.0, pt(*width), t)
+            }
+            DisplayItem::Rect {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => paint(p, color).fill_rect(pt(*x), top + pt(*y), pt(*width), pt(*height)),
+            DisplayItem::Path {
+                x,
+                y,
+                commands,
+                fill,
+                color,
+            } => {
+                let (ox, oy) = (pt(*x), top + pt(*y));
+                let at = |x: f64, y: f64| point(px(ox + pt(x)), px(oy + pt(y)));
+                let mut q = paint(p, color).begin_path();
+                for c in commands {
+                    q = match *c {
+                        PathCommand::MoveTo { x, y } => {
+                            let to = at(x, y);
+                            q.move_to(to.x.0, to.y.0)
+                        }
+                        PathCommand::LineTo { x, y } => {
+                            let to = at(x, y);
+                            q.line_to(to.x.0, to.y.0)
+                        }
+                        PathCommand::QuadTo { x1, y1, x, y } => {
+                            q.quadratic_curve_to(at(x1, y1), at(x, y))
+                        }
+                        PathCommand::CubicTo {
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            x,
+                            y,
+                        } => q.bezier_curve_to(at(x1, y1), at(x2, y2), at(x, y)),
+                        PathCommand::Close => q.close_path(),
+                    };
+                }
+                if *fill {
+                    q.fill()
+                } else {
+                    q.stroke_style_from_view(SvgPaint::CurrentColor)
+                        .line_width((size * 0.04).max(1.0))
+                        .stroke()
+                }
+            }
+        };
+    }
+    p
+}
+
+/// How far the math axis is above the baseline, in ems (TeX's
+/// `axis_height`, KaTeX's 0.25): where an inline formula's middle goes.
+const AXIS: f64 = 0.25;
+
+/// Room above and below a formula's box, in ems. The box comes from KaTeX's
+/// metrics, which leave out how far round glyphs like `0` and `6` overshoot
+/// the baseline and cap height, and the canvas clips what leaves it.
+const OVERSHOOT: f64 = 0.05;
+
+/// `formula` drawn at `size` points per em. Inline (not `display`), the box
+/// is padded so its middle is the formula's math axis, which
+/// `align-middle` puts at the middle of the text's x height.
+fn render(formula: &Formula, size: f32, display: bool) -> AnyElement {
+    let list = &formula.list;
+    let (above, below) = if display {
+        (list.height + OVERSHOOT, list.depth + OVERSHOOT)
+    } else {
+        let half = (list.height - AXIS).max(list.depth + AXIS) + OVERSHOOT;
+        (half + AXIS, half - AXIS)
+    };
+    let top = ((above - list.height) as f32) * size;
+    let width = list.width as f32 * size;
+    let height = (above + below) as f32 * size;
+    let painter = draw(list, size, top);
+    canvas(painter)
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
+        .into_element()
+}
+
+/// `tex` typeset and drawn at `size` points per em; `None` if RaTeX cannot
+/// read it.
+pub fn formula(tex: &str, display: bool, size: f32) -> Option<AnyElement> {
+    let formula = typeset(tex, display)?;
+    Some(render(&formula, size, display))
+}

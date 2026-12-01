@@ -38,3 +38,4 @@
 | 中文加粗修复 | 把 `**（重点）**` 改成 `（**重点**）`，让 CommonMark 识别强调 |
 | 目录块 | `[toc]` 解析成 `toc` atom 节点；按当前标题生成可点击目录，保存时还原为 `[toc]` 段落 |
 | 导出 Word/ePub/LaTeX | 与 PDF 共用 pandoc；Word 为 docx，ePub 为 epub，LaTeX 为 tex |
+| 数学节点 | `$...$` → `mathInline`，`$$...$$` → `mathBlock`；RaTeX 画成 canvas，保存时还原 TeX |

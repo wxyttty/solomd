@@ -8,6 +8,8 @@ mod document;
 mod export;
 mod find;
 mod highlight;
+mod math_nodes;
+mod math_render;
 mod mermaid;
 pub mod settings;
 mod toc;
