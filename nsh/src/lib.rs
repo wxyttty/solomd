@@ -49,6 +49,7 @@ use settings::Settings;
 fn native(_registry: &mut nsh_core::element::Registry) {}
 
 static INITIAL_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+static ACTIVATION_SCHEDULED: OnceLock<()> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AiState {
@@ -1173,6 +1174,11 @@ pub fn App() -> impl IntoElement {
     attributes.close_on_press = Some(false);
     current_window().set(attributes);
 
+    if ACTIVATION_SCHEDULED.set(()).is_ok() {
+        // 启动后把应用带到前台；Finder/Open With 可能把应用启动在后台。
+        set_timeout(Duration::from_millis(500), activate_app);
+    }
+
     // 关窗时保存所有标签页；未命名且有改动则留在窗口。
     {
         let doc = doc.clone();
@@ -1700,8 +1706,11 @@ pub fn App() -> impl IntoElement {
         spawn(async move {
             loop {
                 let files = next_open_files().await;
-                for path in files {
-                    open_doc(path);
+                if !files.is_empty() {
+                    for path in files {
+                        open_doc(path);
+                    }
+                    activate_app();
                 }
             }
         });
@@ -2948,6 +2957,25 @@ fn apply_theme_json(json: &str) -> bool {
             false
         }
     }
+}
+
+fn activate_app() {
+    // Finder 投递文件时，已有实例可能被隐藏或最小化；按当前 bundle 路径把应用带回前台。
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(app) = exe
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|ext| ext == "app"))
+    else {
+        return;
+    };
+    let _ = std::process::Command::new("open")
+        .arg("-a")
+        .arg(app)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 fn tab_label(path: Option<&Path>) -> String {
