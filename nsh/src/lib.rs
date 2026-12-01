@@ -591,6 +591,16 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let table_row_before = table_command(doc.clone(), message, refresh.clone(), "addRowBefore");
+    let table_row_after = table_command(doc.clone(), message, refresh.clone(), "addRowAfter");
+    let table_delete_row = table_command(doc.clone(), message, refresh.clone(), "deleteRow");
+    let table_column_before =
+        table_command(doc.clone(), message, refresh.clone(), "addColumnBefore");
+    let table_column_after = table_command(doc.clone(), message, refresh.clone(), "addColumnAfter");
+    let table_delete_column = table_command(doc.clone(), message, refresh.clone(), "deleteColumn");
+    let table_header = table_command(doc.clone(), message, refresh.clone(), "toggleHeaderRow");
+    let table_delete = table_command(doc.clone(), message, refresh.clone(), "deleteTable");
+
     let insert_image: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -1180,6 +1190,14 @@ pub fn App() -> impl IntoElement {
         let insert_toc = insert_toc.clone();
         let insert_image = insert_image.clone();
         let insert_table = insert_table.clone();
+        let table_row_before = table_row_before.clone();
+        let table_row_after = table_row_after.clone();
+        let table_delete_row = table_delete_row.clone();
+        let table_column_before = table_column_before.clone();
+        let table_column_after = table_column_after.clone();
+        let table_delete_column = table_delete_column.clone();
+        let table_header = table_header.clone();
+        let table_delete = table_delete.clone();
         set_application_menu(Some(vec![
             MenuItem::submenu(
                 "文件",
@@ -1253,6 +1271,21 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("图片…").on_select(move || insert_image()),
                     MenuItem::new("表格").on_select(move || insert_table()),
                     MenuItem::new("目录").on_select(move || insert_toc()),
+                ],
+            ),
+            MenuItem::submenu(
+                "表格",
+                vec![
+                    MenuItem::new("上方插入行").on_select(move || table_row_before()),
+                    MenuItem::new("下方插入行").on_select(move || table_row_after()),
+                    MenuItem::new("删除行").on_select(move || table_delete_row()),
+                    MenuItem::separator(),
+                    MenuItem::new("左侧插入列").on_select(move || table_column_before()),
+                    MenuItem::new("右侧插入列").on_select(move || table_column_after()),
+                    MenuItem::new("删除列").on_select(move || table_delete_column()),
+                    MenuItem::separator(),
+                    MenuItem::new("切换表头行").on_select(move || table_header()),
+                    MenuItem::new("删除表格").on_select(move || table_delete()),
                 ],
             ),
             MenuItem::submenu(
@@ -2609,6 +2642,19 @@ fn pandoc_export(
                 Err(error) => message.set(Some(error)),
             }
         });
+    })
+}
+
+fn table_command(
+    doc: Rc<RefCell<Document>>,
+    message: Signal<Option<String>>,
+    refresh: Rc<dyn Fn()>,
+    name: &'static str,
+) -> Rc<dyn Fn()> {
+    Rc::new(move || match doc.borrow_mut().run_command(name) {
+        Ok(true) => refresh(),
+        Ok(false) => message.set(Some("请把光标放进表格".into())),
+        Err(error) => message.set(Some(error)),
     })
 }
 

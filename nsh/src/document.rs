@@ -399,6 +399,19 @@ impl Document {
         Ok(())
     }
 
+    /// 运行命令注册表里的命令（表格编辑等）；返回是否生效。
+    pub fn run_command(&mut self, name: &str) -> Result<bool, String> {
+        let command = self
+            .commands
+            .make(name, &serde_json::json!({}), &self.schema)
+            .map_err(|error| format!("命令 {name} 不可用：{error}"))?;
+        let applied = self.session.run(&command);
+        if applied {
+            self.dirty = true;
+        }
+        Ok(applied)
+    }
+
     /// 在当前选区插入一个 3×3 GFM 表格。
     pub fn insert_table(&mut self) -> Result<(), String> {
         let state = self.session.state();
@@ -773,6 +786,13 @@ mod tests {
         let saved = doc.current_markdown().unwrap();
         assert!(saved.contains("| 列 1 |"));
         assert!(saved.contains("| --- |"));
+    }
+
+    #[test]
+    fn table_commands_are_registered() {
+        let mut doc = Document::new();
+        doc.insert_table().unwrap();
+        assert!(doc.run_command("addRowAfter").is_ok());
     }
 
     #[test]

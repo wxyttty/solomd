@@ -10,8 +10,9 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
 - **Code, diagrams, and math**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view; `[toc]` becomes a clickable outline; `$...$` and `$$...$$` render through RaTeX. Source mode edits fences and TeX source.
 - **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited, typewriter mode that keeps the caret line around 42% from the top, and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
-- **Export**: standalone themed HTML, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact.
+- **Export**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact.
 - **Multiple windows**: File → New Window starts an independent process, useful for two notes side by side.
+- **Insert and tables**: the Insert menu adds images, a 3×3 table, or a TOC; the Table menu adds/deletes rows and columns, toggles the header row, or deletes the table.
 - **Find and jump**: `⌘F` find and replace (case toggle, previous/next, replace all); `⌘P` filters recent files; `⌘⇧1` opens the outline and recents.
 - **File safety**: checks disk mtime every 2 seconds. A clean document reloads when another tool changes it; unsaved edits get a notice and pause autosave. Saving checks the disk version first and refuses to overwrite a conflicting file; File → Reload discards local edits after confirmation.
 - **CJK detail**: Edit → Fix CJK emphasis rewrites `**（重点）**`, which CommonMark refuses, to `（**重点**）`.
@@ -42,7 +43,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` is a Rust app on NSH 0.7.2. `cargo run` starts the macOS backend during development. Packaging needs the `nsh` CLI. PDF export needs `pandoc` and `typst` (`brew install pandoc typst`); without them only the export action fails, editing is unaffected.
+`nsh/` is a Rust app on NSH 0.7.2. `cargo run` starts the macOS backend during development. Packaging needs the `nsh` CLI. PDF/Word/ePub/LaTeX export needs `pandoc`, and PDF also needs `typst` (`brew install pandoc typst`); without them only the export action fails, editing is unaffected.
 
 ```sh
 nsh package --target macos
@@ -55,7 +56,7 @@ nsh package --target macos
 3. Select text and press the floating “AI writing” button.
 4. Before the first AI request, fill in provider, base URL, model, and API key in AI settings.
 5. `⌘⇧1` opens recent files and the outline; `⌘/` switches source mode.
-6. `⌘F` finds and replaces; `⌘P` opens recent files; the File menu exports HTML/PDF and opens independent new windows.
+6. `⌘F` finds and replaces; `⌘P` opens recent files; the File menu exports HTML/PDF/Word/ePub/LaTeX and opens independent new windows.
 7. The View menu sets reading width, body font size, appearance, focus mode, and typewriter mode.
 
 ## Design choices
