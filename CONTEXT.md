@@ -42,3 +42,4 @@
 | 表格命令 | 表格菜单通过命令表执行 addRowBefore/After、addColumnBefore/After、deleteRow/Column/Table、toggleHeaderRow |
 | 脚注引用/定义 | `[^id]` → `footnoteRef`，`[^id]: text` 摘出后追加为 `footnoteDef`；保存还原 |
 | 导入配色 | 读取 NSH 主题 JSON，经 `tokens_of` 校验后 `set_tokens`，原文存入 settings |
+| 打印预览 | 用 pandoc/typst 生成临时 PDF，再 `open_path` 交给系统查看器 |

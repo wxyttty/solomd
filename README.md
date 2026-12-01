@@ -10,7 +10,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
 - **Code, diagrams, and math**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view; `[toc]` becomes a clickable outline; `$...$` and `$$...$$` render through RaTeX. Source mode edits fences and TeX source.
 - **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited, typewriter mode that keeps the caret line around 42% from the top, and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
-- **Export**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact.
+- **Export and print**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact; Print Preview makes a PDF and hands it to the system viewer.
 - **Multiple windows**: File → New Window starts an independent process, useful for two notes side by side.
 - **Themes**: Warm Paper, Graphite, and Celadon are built in; the View menu can import an NSH theme JSON.
 - **Insert and tables**: the Insert menu adds images, a 3×3 table, or a TOC; the Table menu adds/deletes rows and columns, merges/splits cells, toggles the header row, or deletes the table.
@@ -92,7 +92,7 @@ docs/adr/         architecture decisions
 
 - macOS is verified: compile, unit tests, UI tests, and a real window launch.
 - Windows/Linux are kept buildable in direction but are not verified yet.
-- Printing is still limited by NSH; Mermaid, math, and footnotes are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/LaTeX typeset it through pandoc.
+- The native print dialog is not exposed by NSH, so printing goes through Print Preview; Mermaid, math, and footnotes are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/LaTeX typeset it through pandoc.
 
 ## License and credits
 
