@@ -25,3 +25,6 @@ nsh/.nsh/
 
 # Local-only scratch
 .local/
+
+# Packaged local artifacts
+dist/

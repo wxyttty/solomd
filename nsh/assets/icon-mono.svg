@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">SoloMD monochrome mark</title>
+  <desc id="desc">A folded ribbon silhouette in a single ink color on transparency.</desc>
+  <path d="M286 304H738V420H286Z" fill="#000000"/>
+  <path d="M738 420H568L286 604H456Z" fill="#000000"/>
+  <path d="M286 604H456L572 720H402Z" fill="#000000"/>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">SoloMD dark app icon</title>
+  <desc id="desc">A folded warm-paper ribbon on a graphite rounded square.</desc>
+  <rect x="80" y="80" width="864" height="864" rx="192" fill="#1B1916"/>
+  <path d="M286 304H738V420H286Z" fill="#F6E7D4"/>
+  <path d="M738 420H568L286 604H456Z" fill="#C56A3D"/>
+  <path d="M286 604H456L572 720H402Z" fill="#F6E7D4"/>
+</svg>
