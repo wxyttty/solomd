@@ -1178,7 +1178,6 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let tabs = tabs.clone();
         let window = current_window();
-        let close_window = window.clone();
         window.on_close_press(move |_| {
             if source_mode.get_untracked()
                 && let Err(error) = doc.borrow_mut().end_source()
@@ -1212,7 +1211,7 @@ pub fn App() -> impl IntoElement {
                     return;
                 }
             }
-            close_window.close();
+            nsh_core::element::desktop::quit();
         });
     }
 
