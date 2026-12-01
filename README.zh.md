@@ -90,8 +90,8 @@ docs/adr/         架构决策
 
 - macOS 已验证：编译、单元测试、UI 测试、真实窗口启动。
 - Windows/Linux 代码保持可编译方向，尚未验证。
-- 脚注与打印仍在后续版本；Mermaid 与公式使用源码模式编辑源码。
+- 脚注与打印仍在后续版本；Mermaid 与公式使用源码模式编辑源码；HTML 导出保留公式的 TeX 文本，PDF/Word/ePub/LaTeX 由 pandoc 排版。
 
 ## 许可与致谢
 
-MIT。编辑器内核来自 [NSH](https://github.com/longbridge/nsh) 的 `RichEditor`，其 ProseMirror/Tiptap 移植部分遵循 MIT；架构参考了 Typora、Nomo、ArcMD、markgo 等编辑器的交互取舍。
+MIT。编辑器内核来自 [NSH](https://github.com/longbridge/nsh) 的 `RichEditor`，其 ProseMirror/Tiptap 移植部分遵循 MIT；数学公式排版来自 NSH 的 RaTeX 与 KaTeX 字体（OFL）。架构参考了 Typora、Nomo、ArcMD、markgo 等编辑器的交互取舍。

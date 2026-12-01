@@ -90,7 +90,7 @@ docs/adr/         architecture decisions
 
 - macOS is verified: compile, unit tests, UI tests, and a real window launch.
 - Windows/Linux are kept buildable in direction but are not verified yet.
-- Footnotes and printing are later work; Mermaid and math are edited in source mode.
+- Footnotes and printing are later work; Mermaid and math are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/LaTeX typeset it through pandoc.
 
 ## License and credits
 
