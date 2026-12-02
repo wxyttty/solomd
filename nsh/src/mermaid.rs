@@ -106,6 +106,7 @@ pub fn to_markdown(schema: &Schema, doc: &Node) -> Result<Node, String> {
     crate::toc::rewrite_blocks(&mut json, false);
     crate::math_nodes::rewrite_blocks(&mut json, false);
     crate::footnote::rewrite_blocks(&mut json, false);
+    crate::ai_review::rewrite_blocks(&mut json);
     schema
         .node_from_json(&json)
         .map_err(|e| format!("文档结构转换失败：{e}"))

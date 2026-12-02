@@ -1,4 +1,5 @@
-<!-- MINI-TRELLIS:START -->
+\<!-- MINI-TRELLIS:START -->
+
 # Mini-Trellis 工作约定
 
 本仓库使用 mini-trellis 薄壳工作流（skills：shape / verify / finish）。
@@ -6,7 +7,7 @@
 ## 三档模式（接到开发类请求先定档；Direct 是默认）
 
 - **Direct**：明确、局部、低风险 → 直接实现，完成后 verify。零提问、零任务文件。
-- **Shaped**：存在 1~5 个影响方向的决定（用户可见行为 / API 契约 / 数据模型 / 安全边界 / 不可逆架构 / 范围）→ 先 shape，产出 `.mini/tasks/current.md`，再实现、verify。
+- **Shaped**：存在 1\~5 个影响方向的决定（用户可见行为 / API 契约 / 数据模型 / 安全边界 / 不可逆架构 / 范围）→ 先 shape，产出 `.mini/tasks/current.md`，再实现、verify。
 - **Structured**：跨会话 / 多个独立可交付物 / 大迁移 → shape 后升级为 spec + tickets（to-spec / to-tickets 类技能），不在单会话里硬扛。
 
 判定权在模型；用户说"正式点 / 走流程"即升档，说"直接做"即降档。
@@ -25,7 +26,8 @@
 ## 持久化唯一标准
 
 只有"再发现成本 > 维护成本"的知识才落盘：词汇 → CONTEXT.md，不变量 → 本文件，难逆转决策 → docs/adr/。其余留在代码、测试与 git history。
-<!-- MINI-TRELLIS:END -->
+
+\<!-- MINI-TRELLIS:END -->
 
 # SoloMD 编码规范与不变量
 

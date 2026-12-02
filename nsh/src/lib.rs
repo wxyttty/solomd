@@ -4,6 +4,7 @@
 //! 最近文件、大纲与字数。AI 写作能力在后续模块接入。
 
 mod ai;
+mod ai_review;
 mod code_block;
 mod document;
 mod export;
@@ -176,6 +177,7 @@ pub fn App() -> impl IntoElement {
     let ai_review = signal(false);
     let ai_target_from = signal(0usize);
     let ai_target_to = signal(0usize);
+    let ai_original = signal(String::new());
     let ai_owner = nsh_core::element::Owner::current();
 
     let initial_tab_path = doc.borrow().path.clone();
@@ -267,6 +269,7 @@ pub fn App() -> impl IntoElement {
             cursor_line.set(1);
             cursor_column.set(1);
             external_conflict.set(false);
+            ai_review.set(false);
             revision.update(|revision| *revision += 1);
             refresh();
             refresh_tab_views();
@@ -329,6 +332,7 @@ pub fn App() -> impl IntoElement {
             cursor_line.set(1);
             cursor_column.set(1);
             external_conflict.set(false);
+            ai_review.set(false);
             revision.update(|revision| *revision += 1);
             refresh();
             refresh_tab_views();
@@ -1024,7 +1028,10 @@ pub fn App() -> impl IntoElement {
             } else {
                 (from, to)
             };
-            let result = doc.borrow_mut().replace_selection(from, to, &text);
+            let original = ai_original.get_untracked();
+            let result =
+                doc.borrow_mut()
+                    .insert_ai_review(from, to, &original, &text, action.label());
             match result {
                 Ok(()) => {
                     ai_review.set(true);
@@ -1064,6 +1071,7 @@ pub fn App() -> impl IntoElement {
             };
             ai_target_from.set(sel.from);
             ai_target_to.set(sel.to);
+            ai_original.set(sel.text.clone());
             let config = settings.borrow().ai.clone();
             if config.api_key.trim().is_empty() {
                 ai_error.set(Some(format!(
@@ -1128,41 +1136,55 @@ pub fn App() -> impl IntoElement {
 
     let apply_ai: Rc<dyn Fn()> = apply_preview.clone();
 
-    let accept_ai: Rc<dyn Fn()> = Rc::new({
-        let doc = doc.clone();
-        let save = save.clone();
-        move || {
-            ai_review.set(false);
-            ai_state.set(AiState::Idle);
-            ai_result.set(String::new());
-            if doc.borrow().path.is_some() {
-                save();
-            }
-            doc.borrow().session.focus();
-        }
-    });
-
-    let reject_ai: Rc<dyn Fn()> = Rc::new({
+    let accept_review: Rc<dyn Fn(usize, String)> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
-        move || {
-            let command = nsh_base::rich_editor::commands::command(history::undo);
-            doc.borrow().session.run(&command);
-            ai_review.set(false);
-            ai_state.set(AiState::Idle);
-            ai_result.set(String::new());
-            refresh();
-            doc.borrow().session.focus();
+        move |pos, result| {
+            let outcome = doc.borrow_mut().replace_selection(pos, pos + 1, &result);
+            match outcome {
+                Ok(()) => {
+                    ai_review.set(false);
+                    ai_state.set(AiState::Idle);
+                    ai_result.set(String::new());
+                    refresh();
+                    doc.borrow().session.focus();
+                }
+                Err(error) => message.set(Some(error)),
+            }
         }
     });
 
-    let continue_ai: Rc<dyn Fn()> = Rc::new({
-        let reject = reject_ai.clone();
+    let reject_review: Rc<dyn Fn(usize, String)> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move |pos, original| {
+            let outcome = doc.borrow_mut().replace_plain(pos, pos + 1, &original);
+            match outcome {
+                Ok(()) => {
+                    ai_review.set(false);
+                    ai_state.set(AiState::Idle);
+                    ai_result.set(String::new());
+                    refresh();
+                    doc.borrow().session.focus();
+                }
+                Err(error) => message.set(Some(error)),
+            }
+        }
+    });
+
+    let continue_review: Rc<dyn Fn(usize, String)> = Rc::new({
+        let reject = reject_review.clone();
         let open_ai = open_ai.clone();
-        move || {
-            reject();
+        move |pos, original| {
+            reject(pos, original);
             open_ai();
         }
+    });
+
+    crate::ai_review::install(crate::ai_review::Handlers {
+        accept: accept_review,
+        reject: reject_review,
+        continue_: continue_review,
     });
 
     let copy_ai: Rc<dyn Fn()> = Rc::new({
@@ -2718,67 +2740,6 @@ pub fn App() -> impl IntoElement {
                                     })
                                     .child(preview)
                                     .child(footer),
-                            ),
-                    )
-                    .into_element()
-            }
-        }))
-        .child(dynamic({
-            let accept = accept_ai.clone();
-            let reject = reject_ai.clone();
-            let continue_ai = continue_ai.clone();
-            move || {
-                if !ai_review.get() {
-                    return view().into_element();
-                }
-                let label = ai_action
-                    .get()
-                    .map(|action| action.label())
-                    .unwrap_or("AI");
-                view()
-                    .absolute()
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(34.0))
-                    .px(px(16.0))
-                    .flex_row()
-                    .justify_center()
-                    .child(
-                        view()
-                            .w_full()
-                            .max_w(px(700.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .p(px(12.0))
-                            .rounded(px(10.0))
-                            .bg(move || theme().popover)
-                            .border(px(1.0))
-                            .border_color(move || theme().border)
-                            .shadow_lg()
-                            .child(
-                                text(format!("{label}结果已写入原文；接受、拒绝，或继续修改。"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(bar_button("拒绝", {
-                                        let reject = reject.clone();
-                                        move || reject()
-                                    }))
-                                    .child(bar_button("接受", {
-                                        let accept = accept.clone();
-                                        move || accept()
-                                    }))
-                                    .child(bar_button("继续", {
-                                        let continue_ai = continue_ai.clone();
-                                        move || continue_ai()
-                                    })),
                             ),
                     )
                     .into_element()

@@ -20,7 +20,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **File safety**: checks disk mtime every 2 seconds. A clean document reloads when another tool changes it; unsaved edits get a notice and pause autosave. Saving checks the disk version first and refuses to overwrite a conflicting file; File → Reload discards local edits after confirmation.
 - **CJK detail**: Edit → Fix CJK emphasis rewrites `**（重点）**`, which CommonMark refuses, to `（**重点**）`.
 - **Status bar**: cursor line/column, words, characters, lines, and reading time.
-- **AI writing**: select text and use the right-click menu or the AI menu for rewrite, continue, translate, format or polish. Continue uses the text before the cursor as context. The result is written back in place and shown with a “Reject / Accept / Continue” review bar; only Accept persists it. Only OpenAI-compatible endpoints are supported; API keys live in the local `settings.json` with mode 0600, never in logs and never in the system keychain. AI settings are a separate window and never block opening the AI panel.
+- **AI writing**: select text and use the right-click menu or the AI menu for rewrite, continue, translate, format or polish. Continue uses the text before the cursor as context. The result is shown in place as an “Original / AI suggestion” review block; Accept replaces the original and Reject keeps it. Only OpenAI-compatible endpoints are supported; API keys live in the local `settings.json` with mode 0600, never in logs and never in the system keychain. AI settings are a separate window and never block opening the AI panel.
 
 ## What this is not
 

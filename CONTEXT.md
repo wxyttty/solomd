@@ -45,3 +45,4 @@
 | 打印预览 | 用 pandoc/typst 生成临时 PDF，再 `open_path` 交给系统查看器 |
 | 代码块复制 | 自定义 codeBlock NodeView 的复制按钮，把 node.text_content 写入剪贴板 |
 | 图片 lightbox | 自定义 image NodeView 点击后把 src 写入 lightbox 信号，全屏浮层显示 |
+| AI 复核块 | 文档内的 aiReview atom 节点，并排显示原文与 AI 建议；接受替换，拒绝恢复原文 |

@@ -95,6 +95,7 @@ impl Document {
             kit::table_kit(),
             crate::mermaid::extension(),
             crate::toc::extension(),
+            crate::ai_review::extension(),
         ];
         extensions.extend(crate::math_nodes::extensions());
         extensions.extend(crate::footnote::extensions());
@@ -115,7 +116,8 @@ impl Document {
                     .with("footnoteRef", Arc::new(crate::footnote::RefView))
                     .with("footnoteDef", Arc::new(crate::footnote::DefView))
                     .with("codeBlock", Arc::new(crate::code_block::CodeBlockView))
-                    .with("image", Arc::new(crate::image_view::ImageView)),
+                    .with("image", Arc::new(crate::image_view::ImageView))
+                    .with("aiReview", Arc::new(crate::ai_review::AiReviewView)),
             ),
             source_override: None,
             front_matter: String::new(),
@@ -442,6 +444,40 @@ impl Document {
         self.session
             .dispatch(tr)
             .map_err(|e| format!("插入目录失败：{e}"))?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// 在 `from..to` 插入 AI 复核节点；原文与结果并排显示在文档里。
+    pub fn insert_ai_review(
+        &mut self,
+        from: usize,
+        to: usize,
+        original: &str,
+        result: &str,
+        action: &str,
+    ) -> Result<(), String> {
+        let json = serde_json::json!([{
+            "type": crate::ai_review::NODE,
+            "attrs": {
+                "original": original,
+                "result": result,
+                "action": action,
+            }
+        }]);
+        let fragment =
+            Fragment::from_json(&self.schema, &json).map_err(|e| format!("创建复核块失败：{e}"))?;
+        let slice = Slice::max_open(fragment, true);
+        let state = self.session.state();
+        let max = state.doc().content().size();
+        let from = from.min(max);
+        let to = to.min(max).max(from);
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), from, Some(to)));
+        tr.replace_selection(slice);
+        self.session
+            .dispatch(tr)
+            .map_err(|e| format!("插入复核块失败：{e}"))?;
         self.dirty = true;
         Ok(())
     }
