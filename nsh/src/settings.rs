@@ -37,10 +37,16 @@ impl Default for AiSettings {
 pub struct Settings {
     #[serde(default)]
     pub recent: Vec<String>,
+    #[serde(default)]
+    pub session: Vec<String>,
+    #[serde(default)]
+    pub session_active: usize,
     #[serde(default = "default_width")]
     pub reading_width: f32,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
     #[serde(default)]
     pub show_sidebar: bool,
     #[serde(default)]
@@ -65,6 +71,10 @@ fn default_font_size() -> f32 {
     16.0
 }
 
+fn default_line_height() -> f32 {
+    1.75
+}
+
 fn default_theme() -> String {
     "warm".into()
 }
@@ -77,8 +87,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             recent: Vec::new(),
+            session: Vec::new(),
+            session_active: 0,
             reading_width: default_width(),
             font_size: default_font_size(),
+            line_height: default_line_height(),
             show_sidebar: false,
             focus_mode: false,
             typewriter: false,

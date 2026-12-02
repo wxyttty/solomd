@@ -119,13 +119,43 @@ pub fn App() -> impl IntoElement {
     }
     crate::math_nodes::set_base_size(settings.borrow().font_size);
     let initial = INITIAL_PATH.get().cloned().flatten();
-    let (initial_doc, initial_error) = match &initial {
-        Some(path) => match Document::open(path) {
-            Ok(doc) => (doc, None),
-            Err(e) => (Document::new(), Some(e)),
-        },
-        None => (Document::new(), None),
+    let persist_session = !running_tests();
+    let session_enabled =
+        persist_session && initial.is_none() && !settings.borrow().session.is_empty();
+    let mut startup_paths: Vec<PathBuf> = match &initial {
+        Some(path) => vec![path.clone()],
+        None if session_enabled => settings
+            .borrow()
+            .session
+            .iter()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .collect(),
+        None => Vec::new(),
     };
+    let session_active = if initial.is_some() {
+        0
+    } else {
+        settings
+            .borrow()
+            .session_active
+            .min(startup_paths.len().saturating_sub(1))
+    };
+    let mut initial_error = None;
+    let mut loaded = Vec::new();
+    for path in startup_paths.drain(..) {
+        match Document::open(&path) {
+            Ok(doc) => loaded.push(doc),
+            Err(error) if initial.is_some() => initial_error = Some(error),
+            Err(_) => {}
+        }
+    }
+    if loaded.is_empty() {
+        loaded.push(Document::new());
+    }
+    let active_index = session_active.min(loaded.len() - 1);
+    let mut slots: Vec<Option<Document>> = loaded.into_iter().map(Some).collect();
+    let initial_doc = slots[active_index].take().expect("active document");
     if initial.is_some()
         && initial_error.is_none()
         && let Some(path) = &initial
@@ -154,6 +184,7 @@ pub fn App() -> impl IntoElement {
     let revision = signal(0u64);
     let width = signal(settings.borrow().reading_width);
     let font_size = signal(settings.borrow().font_size);
+    let line_height = signal(settings.borrow().line_height);
     let theme_name = signal(settings.borrow().theme.clone());
     let source_mode = signal(false);
     let source_text = signal(SharedString::default());
@@ -199,13 +230,31 @@ pub fn App() -> impl IntoElement {
 
     let initial_tab_path = doc.borrow().path.clone();
     let initial_tab_dirty = doc.borrow().dirty;
-    let tabs = Rc::new(RefCell::new(vec![TabState::new(None)]));
-    let active_tab = signal(0usize);
+    let tabs = Rc::new(RefCell::new(
+        slots.into_iter().map(TabState::new).collect::<Vec<_>>(),
+    ));
+    let active_tab = signal(active_index);
     let tab_generation = signal(0u64);
-    let tab_views = signal(vec![TabView {
-        label: tab_label(initial_tab_path.as_deref()),
-        dirty: initial_tab_dirty,
-    }]);
+    let initial_views = tabs
+        .borrow()
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let (path, dirty) = if index == active_index {
+                (initial_tab_path.clone(), initial_tab_dirty)
+            } else {
+                tab.doc
+                    .as_ref()
+                    .map(|doc| (doc.path.clone(), doc.dirty))
+                    .unwrap_or((None, false))
+            };
+            TabView {
+                label: tab_label(path.as_deref()),
+                dirty,
+            }
+        })
+        .collect::<Vec<_>>();
+    let tab_views = signal(initial_views);
 
     let refresh: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
@@ -221,6 +270,7 @@ pub fn App() -> impl IntoElement {
     let refresh_tab_views: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let tabs = tabs.clone();
+        let settings = settings.clone();
         move || {
             let active = active_tab.get_untracked();
             let current = doc.borrow();
@@ -244,8 +294,31 @@ pub fn App() -> impl IntoElement {
                 })
                 .collect();
             tab_views.set(views);
+            if persist_session {
+                let mut paths = Vec::new();
+                let mut active_pos = 0;
+                for (index, tab) in tabs.borrow().iter().enumerate() {
+                    let path = if index == active {
+                        current.path.clone()
+                    } else {
+                        tab.doc.as_ref().and_then(|doc| doc.path.clone())
+                    };
+                    if let Some(path) = path {
+                        if index == active {
+                            active_pos = paths.len();
+                        }
+                        paths.push(path.to_string_lossy().to_string());
+                    }
+                }
+                let mut settings = settings.borrow_mut();
+                settings.session = paths;
+                settings.session_active = active_pos;
+                settings.save();
+            }
         }
     });
+
+    refresh_tab_views();
 
     let store_active: Rc<dyn Fn()> = refresh_tab_views.clone();
 
@@ -970,6 +1043,15 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let set_line_height: Rc<dyn Fn(f32)> = Rc::new({
+        let settings = settings.clone();
+        move |value: f32| {
+            line_height.set(value);
+            settings.borrow_mut().line_height = value;
+            settings.borrow().save();
+        }
+    });
+
     let set_theme: Rc<dyn Fn(String)> = Rc::new({
         let settings = settings.clone();
         move |name: String| {
@@ -1609,6 +1691,7 @@ pub fn App() -> impl IntoElement {
         let set_appearance = set_appearance.clone();
         let set_width = set_width.clone();
         let set_font_size = set_font_size.clone();
+        let set_line_height = set_line_height.clone();
         let set_theme = set_theme.clone();
         let import_theme = import_theme.clone();
         let toggle_focus = toggle_focus.clone();
@@ -1810,6 +1893,23 @@ pub fn App() -> impl IntoElement {
                             MenuItem::new("大 · 18").on_select({
                                 let set_font_size = set_font_size.clone();
                                 move || set_font_size(18.0)
+                            }),
+                        ],
+                    ),
+                    MenuItem::submenu(
+                        "行距",
+                        vec![
+                            MenuItem::new("紧凑 · 1.5").on_select({
+                                let set_line_height = set_line_height.clone();
+                                move || set_line_height(1.5)
+                            }),
+                            MenuItem::new("标准 · 1.75").on_select({
+                                let set_line_height = set_line_height.clone();
+                                move || set_line_height(1.75)
+                            }),
+                            MenuItem::new("宽松 · 2.0").on_select({
+                                let set_line_height = set_line_height.clone();
+                                move || set_line_height(2.0)
                             }),
                         ],
                     ),
@@ -2389,6 +2489,7 @@ pub fn App() -> impl IntoElement {
                                                 move || {
                                                     let focus = focus_mode.get();
                                                     let size = font_size.get();
+                                                    let leading = line_height.get();
                                                     let _tab = tab_generation.get();
                                                     let session = doc_for_selection.borrow().session.clone();
                                                     if source_mode.get() {
@@ -2475,7 +2576,7 @@ pub fn App() -> impl IntoElement {
                                                         .auto_focus(true)
                                                         .editable(!ai_review.get())
                                                         .focus_mode(Some("deepest".into()))
-                                                        .classes(editor_classes(focus, size))
+                                                        .classes(editor_classes(focus, size, leading))
                                                         .placeholder(
                                                             "开始写作，或按 ⌘O 打开 Markdown 文件",
                                                         )
@@ -3811,23 +3912,36 @@ fn display_path(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
+fn running_tests() -> bool {
+    // 集成测试从 target/{debug,release}/{deps,build} 启动；不读取或改写用户的会话。
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let parts: Vec<String> = exe
+        .components()
+        .filter_map(|part| part.as_os_str().to_str().map(str::to_owned))
+        .collect();
+    parts.iter().any(|part| part == "target")
+        && parts.iter().any(|part| part == "deps" || part == "build")
+}
+
 fn source_editor_classes() -> EditorClasses {
     let mut classes = EditorClasses::default();
     classes.content = Some("px-10 py-10".into());
     classes
 }
 
-fn editor_classes(focus: bool, font_size: f32) -> RichEditorClasses {
+fn editor_classes(focus: bool, font_size: f32, line_height: f32) -> RichEditorClasses {
     let mut classes = RichEditorClasses::default();
     let dim = if focus { " opacity-60" } else { "" };
     classes.content = Some("px-10 py-10".into());
-    classes.root = Some(format!("text-[{font_size}px] leading-[1.75]").into());
+    classes.root = Some(format!("text-[{font_size}px] leading-[{line_height}]").into());
     classes.placeholder = Some("text-muted-foreground".into());
     classes.focused_node = Some("opacity-100!".into());
     let mut nodes = BTreeMap::new();
     nodes.insert(
         "paragraph".into(),
-        format!("text-[{font_size}px] leading-[1.75] my-3{dim}"),
+        format!("text-[{font_size}px] leading-[{line_height}] my-3{dim}"),
     );
     nodes.insert(
         "heading[level=1]".into(),
