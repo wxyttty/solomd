@@ -37,7 +37,9 @@ use nsh_base::rich_editor::view::{
 };
 use nsh_base::theme;
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
-use nsh_core::element::desktop::{MenuItem, current_window, set_application_menu, title_bar};
+use nsh_core::element::desktop::{
+    MenuItem, current_window, popup_menu_at, set_application_menu, title_bar,
+};
 use nsh_core::element::set_color_scheme;
 use nsh_core::element::{next_open_files, on_key};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
@@ -170,6 +172,10 @@ pub fn App() -> impl IntoElement {
     let ai_model = signal(settings.borrow().ai.model.clone());
     let ai_key = signal(String::new());
     let ai_key_saved = signal(false);
+    let ai_settings_error = signal(None::<String>);
+    let ai_review = signal(false);
+    let ai_target_from = signal(0usize);
+    let ai_target_to = signal(0usize);
 
     let initial_tab_path = doc.borrow().path.clone();
     let initial_tab_dirty = doc.borrow().dirty;
@@ -979,16 +985,63 @@ pub fn App() -> impl IntoElement {
     let open_ai: Rc<dyn Fn()> = Rc::new({
         let settings = settings.clone();
         move || {
-            let saved = ai::has_key(&settings.borrow().ai.provider);
-            ai_key_saved.set(saved);
-            ai_settings_open.set(!saved);
+            ai_key_saved.set(!settings.borrow().ai.api_key.trim().is_empty());
+            ai_settings_open.set(false);
+            ai_settings_error.set(None);
             ai_open.set(true);
+        }
+    });
+
+    let open_ai_settings: Rc<dyn Fn()> = Rc::new({
+        let settings = settings.clone();
+        move || {
+            let settings = settings.borrow();
+            ai_provider.set(settings.ai.provider.clone());
+            ai_base_url.set(settings.ai.base_url.clone());
+            ai_model.set(settings.ai.model.clone());
+            ai_key.set(String::new());
+            ai_key_saved.set(!settings.ai.api_key.trim().is_empty());
+            drop(settings);
+            ai_settings_error.set(None);
+            ai_settings_open.set(true);
+        }
+    });
+
+    let apply_preview: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || {
+            let text = ai_result.get();
+            if text.trim().is_empty() {
+                return;
+            }
+            let action = ai_action.get_untracked().unwrap_or(Action::Polish);
+            let from = ai_target_from.get_untracked();
+            let to = ai_target_to.get_untracked();
+            let (from, to) = if action == Action::Continue {
+                (to, to)
+            } else {
+                (from, to)
+            };
+            match doc.borrow_mut().replace_selection(from, to, &text) {
+                Ok(()) => {
+                    ai_review.set(true);
+                    ai_open.set(false);
+                    ai_state.set(AiState::Done);
+                    refresh();
+                }
+                Err(error) => {
+                    ai_error.set(Some(error));
+                    ai_state.set(AiState::Failed);
+                }
+            }
         }
     });
 
     let start_ai: Rc<dyn Fn(Action)> = Rc::new({
         let doc = doc.clone();
         let settings = settings.clone();
+        let apply_preview = apply_preview.clone();
         move |action: Action| {
             let sel = selection.get();
             let text = if action == Action::Continue {
@@ -1007,11 +1060,16 @@ pub fn App() -> impl IntoElement {
                 ai_state.set(AiState::Failed);
                 return;
             };
+            ai_target_from.set(sel.from);
+            ai_target_to.set(sel.to);
             let config = settings.borrow().ai.clone();
-            if !ai::has_key(&config.provider) {
-                ai_error.set(Some(format!("先填写 {} 的 API key", config.provider)));
+            if config.api_key.trim().is_empty() {
+                ai_error.set(Some(format!(
+                    "先填写 {} 的 API key；点「设置」配置。",
+                    config.provider
+                )));
                 ai_state.set(AiState::Failed);
-                ai_settings_open.set(true);
+                ai_key_saved.set(false);
                 ai_open.set(true);
                 return;
             }
@@ -1030,19 +1088,23 @@ pub fn App() -> impl IntoElement {
                     selection: text,
                 },
             );
+            let apply_preview = apply_preview.clone();
             spawn(async move {
                 loop {
                     if ai_gen.get_untracked() != generation {
                         break;
                     }
                     match rx.try_recv() {
-                        Ok(AiEvent::Delta(delta)) => ai_result.update(|r| r.push_str(&delta)),
+                        Ok(AiEvent::Delta(delta)) => {
+                            ai_result.update(|result| result.push_str(&delta))
+                        }
                         Ok(AiEvent::Done) => {
                             ai_state.set(AiState::Done);
+                            apply_preview();
                             break;
                         }
-                        Ok(AiEvent::Failed(e)) => {
-                            ai_error.set(Some(e));
+                        Ok(AiEvent::Failed(error)) => {
+                            ai_error.set(Some(error));
                             ai_state.set(AiState::Failed);
                             break;
                         }
@@ -1060,24 +1122,42 @@ pub fn App() -> impl IntoElement {
         }
     });
 
-    let apply_ai: Rc<dyn Fn()> = Rc::new({
+    let apply_ai: Rc<dyn Fn()> = apply_preview.clone();
+
+    let accept_ai: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let save = save.clone();
+        move || {
+            ai_review.set(false);
+            ai_state.set(AiState::Idle);
+            ai_result.set(String::new());
+            if doc.borrow().path.is_some() {
+                save();
+            }
+            doc.borrow().session.focus();
+        }
+    });
+
+    let reject_ai: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
         move || {
-            let text = ai_result.get();
-            if text.trim().is_empty() {
-                return;
-            }
-            let sel = selection.get();
-            let result = doc.borrow_mut().replace_selection(sel.from, sel.to, &text);
-            match result {
-                Ok(()) => {
-                    ai_open.set(false);
-                    refresh();
-                    doc.borrow().session.focus();
-                }
-                Err(e) => message.set(Some(e)),
-            }
+            let command = nsh_base::rich_editor::commands::command(history::undo);
+            doc.borrow().session.run(&command);
+            ai_review.set(false);
+            ai_state.set(AiState::Idle);
+            ai_result.set(String::new());
+            refresh();
+            doc.borrow().session.focus();
+        }
+    });
+
+    let continue_ai: Rc<dyn Fn()> = Rc::new({
+        let reject = reject_ai.clone();
+        let open_ai = open_ai.clone();
+        move || {
+            reject();
+            open_ai();
         }
     });
 
@@ -1122,22 +1202,18 @@ pub fn App() -> impl IntoElement {
             settings.ai.base_url = base_url;
             settings.ai.model = model;
             if !key.trim().is_empty() {
-                match ai::save_key(&provider, key.trim()) {
-                    Ok(()) => {
-                        ai_key.set(String::new());
-                        ai_key_saved.set(true);
-                    }
-                    Err(e) => {
-                        message.set(Some(e));
-                        return;
-                    }
-                }
+                settings.ai.api_key = key.trim().to_string();
+                ai_key.set(String::new());
+            }
+            if settings.ai.api_key.trim().is_empty() {
+                ai_settings_error.set(Some("API key 不能为空。".into()));
+                return;
             }
             settings.save();
+            ai_key_saved.set(!settings.ai.api_key.trim().is_empty());
             drop(settings);
-            ai_key_saved.set(ai::has_key(&provider));
+            ai_settings_error.set(None);
             ai_settings_open.set(false);
-            message.set(None);
         }
     });
 
@@ -1417,6 +1493,9 @@ pub fn App() -> impl IntoElement {
         let open_find = open_find.clone();
         let goto_find = goto_find.clone();
         let open_quick = open_quick.clone();
+        let start_ai = start_ai.clone();
+        let open_ai = open_ai.clone();
+        let open_ai_settings = open_ai_settings.clone();
         let repair_cjk = repair_cjk.clone();
         let paste_plain = paste_plain.clone();
         let insert_toc = insert_toc.clone();
@@ -1523,6 +1602,37 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("合并单元格").on_select(move || table_merge()),
                     MenuItem::new("拆分单元格").on_select(move || table_split()),
                     MenuItem::new("删除表格").on_select(move || table_delete()),
+                ],
+            ),
+            MenuItem::submenu(
+                "AI",
+                vec![
+                    MenuItem::new("打开 AI 面板")
+                        .shortcut("mod+shift+a")
+                        .on_select(move || open_ai()),
+                    MenuItem::separator(),
+                    MenuItem::new("改写").on_select({
+                        let start = start_ai.clone();
+                        move || start(Action::Rewrite)
+                    }),
+                    MenuItem::new("续写").on_select({
+                        let start = start_ai.clone();
+                        move || start(Action::Continue)
+                    }),
+                    MenuItem::new("翻译").on_select({
+                        let start = start_ai.clone();
+                        move || start(Action::Translate)
+                    }),
+                    MenuItem::new("格式化").on_select({
+                        let start = start_ai.clone();
+                        move || start(Action::Format)
+                    }),
+                    MenuItem::new("润色").on_select({
+                        let start = start_ai.clone();
+                        move || start(Action::Polish)
+                    }),
+                    MenuItem::separator(),
+                    MenuItem::new("AI 设置…").on_select(move || open_ai_settings()),
                 ],
             ),
             MenuItem::submenu(
@@ -1827,7 +1937,10 @@ pub fn App() -> impl IntoElement {
             }
             let doc = doc.clone();
             set_timeout(Duration::from_millis(800), move || {
-                if revision.get_untracked() != seq || external_conflict.get_untracked() {
+                if revision.get_untracked() != seq
+                    || external_conflict.get_untracked()
+                    || ai_review.get_untracked()
+                {
                     return;
                 }
                 let mut doc = doc.borrow_mut();
@@ -1855,7 +1968,10 @@ pub fn App() -> impl IntoElement {
             let seq = revision.get_untracked();
             let doc = doc.clone();
             set_timeout(Duration::from_millis(800), move || {
-                if revision.get_untracked() != seq || external_conflict.get_untracked() {
+                if revision.get_untracked() != seq
+                    || external_conflict.get_untracked()
+                    || ai_review.get_untracked()
+                {
                     return;
                 }
                 let mut doc = doc.borrow_mut();
@@ -1878,6 +1994,31 @@ pub fn App() -> impl IntoElement {
         .size_full()
         .relative()
         .flex_col()
+        .on_context_menu({
+            let start = start_ai.clone();
+            let open_settings = open_ai_settings.clone();
+            move |event: &nsh_core::ContextMenuEvent| {
+                let mut items = Vec::new();
+                for action in Action::ALL {
+                    let start = start.clone();
+                    items.push(
+                        MenuItem::new(format!("AI · {}", action.label()))
+                            .on_select(move || start(action)),
+                    );
+                }
+                items.push(MenuItem::separator());
+                items.push(MenuItem::role(MenuRole::Cut));
+                items.push(MenuItem::role(MenuRole::Copy));
+                items.push(MenuItem::role(MenuRole::Paste));
+                items.push(MenuItem::role(MenuRole::SelectAll));
+                items.push(MenuItem::separator());
+                let open_settings = open_settings.clone();
+                items.push(
+                    MenuItem::new("AI 设置…").on_select(move || open_settings()),
+                );
+                std::mem::drop(popup_menu_at(items, event.page_position));
+            }
+        })
         .on_file_drop({
             let open_doc = open_doc.clone();
             move |event: &FileDropEvent| {
@@ -2409,248 +2550,372 @@ pub fn App() -> impl IntoElement {
                         .child(text(move || status_text(stats.get()))),
                 ),
         )
-        .child(dynamic(move || {
-            if !ai_open.get() {
-                return view().into_element();
-            }
+        .child(dynamic({
+            let close = close_ai.clone();
+            let open_settings = open_ai_settings.clone();
+            let start = start_ai.clone();
+            let stop = stop_ai.clone();
+            let copy = copy_ai.clone();
+            let apply = apply_ai.clone();
+            move || {
+                if !ai_open.get() {
+                    return view().into_element();
+                }
 
-            let header = view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(move || {
-                        if ai_settings_open.get() {
-                            "AI 设置".to_string()
-                        } else {
-                            match ai_action.get() {
-                                Some(action) => format!("AI 写作 · {}", action.label()),
-                                None => "AI 写作".to_string(),
-                            }
-                        }
-                    })
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(bar_button("关闭", {
-                    let close = close_ai.clone();
-                    move || close()
-                }));
-
-            let settings_form = view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(field_row(
-                    "供应商",
-                    input()
-                        .value(move || ai_provider.get())
-                        .placeholder("DeepSeek / OpenAI / Ollama")
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(5.0))
-                        .border(px(1.0))
-                        .border_color(move || theme().input)
-                        .bg(move || theme().background)
-                        .on_change(move |value: &str| ai_provider.set(value.to_string())),
-                ))
-                .child(field_row(
-                    "Base URL",
-                    input()
-                        .value(move || ai_base_url.get())
-                        .placeholder("https://api.deepseek.com/v1")
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(5.0))
-                        .border(px(1.0))
-                        .border_color(move || theme().input)
-                        .bg(move || theme().background)
-                        .on_change(move |value: &str| ai_base_url.set(value.to_string())),
-                ))
-                .child(field_row(
-                    "模型",
-                    input()
-                        .value(move || ai_model.get())
-                        .placeholder("deepseek-chat")
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(5.0))
-                        .border(px(1.0))
-                        .border_color(move || theme().input)
-                        .bg(move || theme().background)
-                        .on_change(move |value: &str| ai_model.set(value.to_string())),
-                ))
-                .child(field_row(
-                    "API Key",
-                    input()
-                        .masked(true)
-                        .value(move || ai_key.get())
-                        .placeholder(if ai_key_saved.get() {
-                            "已保存，留空则不修改"
-                        } else {
-                            "粘贴 API key"
+                let header = view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(move || match ai_action.get() {
+                            Some(action) => format!("AI 写作 · {}", action.label()),
+                            None => "AI 写作".to_string(),
                         })
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .rounded(px(5.0))
-                        .border(px(1.0))
-                        .border_color(move || theme().input)
-                        .bg(move || theme().background)
-                        .on_change(move |value: &str| ai_key.set(value.to_string())),
-                ))
-                .child(
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(bar_button("关闭", {
+                        let close = close.clone();
+                        move || close()
+                    }));
+
+                let chips = Action::ALL.into_iter().map(|action| {
+                    let start = start.clone();
+                    view()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded(px(14.0))
+                        .bg(move || {
+                            if ai_action.get() == Some(action) {
+                                theme().primary
+                            } else {
+                                theme().secondary
+                            }
+                        })
+                        .on_press(move || start(action))
+                        .child(
+                            text(action.label())
+                                .text_size(px(12.0))
+                                .text_color(move || {
+                                    if ai_action.get() == Some(action) {
+                                        theme().primary_foreground
+                                    } else {
+                                        theme().secondary_foreground
+                                    }
+                                }),
+                        )
+                });
+
+                let preview = scroll().max_h(px(250.0)).child(
                     text(move || {
-                        if ai_key_saved.get() {
-                            "Key 存在系统钥匙串；设置文件里不保存密钥。"
+                        let result = ai_result.get();
+                        if result.is_empty() {
+                            if ai_state.get() == AiState::Running {
+                                "生成中…".to_string()
+                            } else {
+                                "选中文字后选择动作；续写会把光标前的内容作为上下文。".to_string()
+                            }
                         } else {
-                            "Key 尚未设置；保存后写入系统钥匙串。"
+                            result
                         }
                     })
-                    .text_size(px(11.0))
-                    .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .justify_end()
-                        .gap(px(6.0))
-                        .child(bar_button("取消", {
-                            let ai_settings_open = ai_settings_open;
-                            move || ai_settings_open.set(false)
-                        }))
-                        .child(bar_button("保存", {
-                            let save = save_ai_settings.clone();
-                            move || save()
-                        })),
+                    .text_size(px(14.0))
+                    .line_height(px(23.0)),
                 );
 
-            let chips = Action::ALL.into_iter().map(|action| {
-                let start = start_ai.clone();
-                view()
-                    .px(px(12.0))
-                    .py(px(5.0))
-                    .rounded(px(14.0))
-                    .bg(move || {
-                        if ai_action.get() == Some(action) {
-                            theme().primary
-                        } else {
-                            theme().secondary
-                        }
-                    })
-                    .on_press(move || start(action))
+                let footer = view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(bar_button("设置", {
+                        let open_settings = open_settings.clone();
+                        move || open_settings()
+                    }))
                     .child(
-                        text(action.label())
-                            .text_size(px(12.0))
-                            .text_color(move || {
-                                if ai_action.get() == Some(action) {
-                                    theme().primary_foreground
-                                } else {
-                                    theme().secondary_foreground
-                                }
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(ai_state.get() == AiState::Running, |el| {
+                                el.child(bar_button("停止", {
+                                    let stop = stop.clone();
+                                    move || stop()
+                                }))
+                            })
+                            .when(ai_state.get() == AiState::Done, |el| {
+                                el.child(bar_button("复制", {
+                                    let copy = copy.clone();
+                                    move || copy()
+                                }))
+                                .child(bar_button(
+                                    if selection.get().empty {
+                                        "插入"
+                                    } else {
+                                        "替换"
+                                    },
+                                    {
+                                        let apply = apply.clone();
+                                        move || apply()
+                                    },
+                                ))
+                            })
+                            .when(ai_state.get() == AiState::Failed, |el| {
+                                el.child(bar_button("重试", {
+                                    let start = start.clone();
+                                    let action = ai_action.get().unwrap_or(Action::Polish);
+                                    move || start(action)
+                                }))
                             }),
-                    )
-            });
+                    );
 
-            let preview = scroll().max_h(px(250.0)).child(
-                text(move || {
-                    let result = ai_result.get();
-                    if result.is_empty() {
-                        if ai_state.get() == AiState::Running {
-                            "生成中…".to_string()
-                        } else {
-                            "选中文字后选择动作；续写会把光标前的内容作为上下文。".to_string()
-                        }
-                    } else {
-                        result
-                    }
-                })
-                .text_size(px(14.0))
-                .line_height(px(23.0)),
-            );
-
-            let footer = view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .when(ai_state.get() == AiState::Running, |el| {
-                    el.child(bar_button("停止", {
-                        let stop = stop_ai.clone();
-                        move || stop()
-                    }))
-                })
-                .when(ai_state.get() == AiState::Done, |el| {
-                    el.child(bar_button("复制", {
-                        let copy = copy_ai.clone();
-                        move || copy()
-                    }))
-                    .child(bar_button(
-                        if selection.get().empty {
-                            "插入"
-                        } else {
-                            "替换"
-                        },
-                        {
-                            let apply = apply_ai.clone();
-                            move || apply()
-                        },
-                    ))
-                })
-                .when(ai_state.get() == AiState::Failed, |el| {
-                    el.child(bar_button("重试", {
-                        let start = start_ai.clone();
-                        let action = ai_action.get().unwrap_or(Action::Polish);
-                        move || start(action)
-                    }))
-                })
-                .child(bar_button("关闭", {
-                    let close = close_ai.clone();
-                    move || close()
-                }));
-
-            let body = if ai_settings_open.get() {
-                settings_form.into_element()
-            } else {
                 view()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(34.0))
+                    .px(px(16.0))
+                    .flex_row()
+                    .justify_center()
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(700.0))
+                            .max_h(px(520.0))
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(14.0))
+                            .rounded(px(12.0))
+                            .bg(move || theme().popover)
+                            .border(px(1.0))
+                            .border_color(move || theme().border)
+                            .shadow_lg()
+                            .child(header)
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .child(view().flex_row().flex_wrap().gap(px(6.0)).child(chips))
+                                    .when(!ai_key_saved.get(), |el| {
+                                        el.child(
+                                            text("尚未配置 API key；点「设置」填写后再使用 AI。")
+                                                .text_size(px(12.0))
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                    })
+                                    .when(ai_error.get().is_some(), |el| {
+                                        el.child(
+                                            text(move || ai_error.get().unwrap_or_default())
+                                                .text_size(px(12.0))
+                                                .text_color(move || theme().destructive),
+                                        )
+                                    })
+                                    .child(preview)
+                                    .child(footer),
+                            ),
+                    )
+                    .into_element()
+            }
+        }))
+        .child(dynamic({
+            let accept = accept_ai.clone();
+            let reject = reject_ai.clone();
+            let continue_ai = continue_ai.clone();
+            move || {
+                if !ai_review.get() {
+                    return view().into_element();
+                }
+                let label = ai_action
+                    .get()
+                    .map(|action| action.label())
+                    .unwrap_or("AI");
+                view()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(34.0))
+                    .px(px(16.0))
+                    .flex_row()
+                    .justify_center()
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(700.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(move || theme().popover)
+                            .border(px(1.0))
+                            .border_color(move || theme().border)
+                            .shadow_lg()
+                            .child(
+                                text(format!("{label}结果已写入原文；接受、拒绝，或继续修改。"))
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(bar_button("拒绝", {
+                                        let reject = reject.clone();
+                                        move || reject()
+                                    }))
+                                    .child(bar_button("接受", {
+                                        let accept = accept.clone();
+                                        move || accept()
+                                    }))
+                                    .child(bar_button("继续", {
+                                        let continue_ai = continue_ai.clone();
+                                        move || continue_ai()
+                                    })),
+                            ),
+                    )
+                    .into_element()
+            }
+        }))
+        .child(dynamic({
+            let close = move || {
+                ai_settings_open.set(false);
+                ai_settings_error.set(None);
+            };
+            let save = save_ai_settings.clone();
+            move || {
+                if !ai_settings_open.get() {
+                    return view().into_element();
+                }
+                let settings_form = view()
                     .flex_col()
-                    .gap(px(10.0))
-                    .child(view().flex_row().flex_wrap().gap(px(6.0)).child(chips))
-                    .when(ai_error.get().is_some(), |el| {
+                    .gap(px(8.0))
+                    .child(field_row(
+                        "供应商",
+                        input()
+                            .test_id("ai-provider")
+                            .value(move || ai_provider.get())
+                            .placeholder("DeepSeek / OpenAI / Ollama")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .border(px(1.0))
+                            .border_color(move || theme().input)
+                            .bg(move || theme().background)
+                            .on_change(move |value: &str| ai_provider.set(value.to_string())),
+                    ))
+                    .child(field_row(
+                        "Base URL",
+                        input()
+                            .test_id("ai-base-url")
+                            .value(move || ai_base_url.get())
+                            .placeholder("https://api.deepseek.com/v1")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .border(px(1.0))
+                            .border_color(move || theme().input)
+                            .bg(move || theme().background)
+                            .on_change(move |value: &str| ai_base_url.set(value.to_string())),
+                    ))
+                    .child(field_row(
+                        "模型",
+                        input()
+                            .test_id("ai-model")
+                            .value(move || ai_model.get())
+                            .placeholder("deepseek-chat")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .border(px(1.0))
+                            .border_color(move || theme().input)
+                            .bg(move || theme().background)
+                            .on_change(move |value: &str| ai_model.set(value.to_string())),
+                    ))
+                    .child(field_row(
+                        "API Key",
+                        input()
+                            .test_id("ai-key")
+                            .masked(true)
+                            .value(move || ai_key.get())
+                            .placeholder(if ai_key_saved.get() {
+                                "已保存，留空则不修改"
+                            } else {
+                                "粘贴 API key"
+                            })
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .border(px(1.0))
+                            .border_color(move || theme().input)
+                            .bg(move || theme().background)
+                            .on_change(move |value: &str| ai_key.set(value.to_string())),
+                    ))
+                    .child(
+                        text(move || {
+                            if ai_key_saved.get() {
+                                "Key 存在系统钥匙串；设置文件里不保存密钥。".to_string()
+                            } else {
+                                "Key 尚未设置；保存后写入系统钥匙串。".to_string()
+                            }
+                        })
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .when(ai_settings_error.get().is_some(), |el| {
                         el.child(
-                            text(move || ai_error.get().unwrap_or_default())
-                                .text_size(px(12.0))
+                            text(move || ai_settings_error.get().unwrap_or_default())
+                                .text_size(px(11.0))
                                 .text_color(move || theme().destructive),
                         )
                     })
-                    .child(preview)
-                    .child(footer)
-                    .into_element()
-            };
+                    .child(
+                        view().flex_row().justify_end().child(bar_button("保存", {
+                            let save = save.clone();
+                            move || save()
+                        })),
+                    );
 
-            view()
-                .absolute()
-                .left(px(0.0))
-                .right(px(0.0))
-                .bottom(px(34.0))
-                .px(px(16.0))
-                .flex_row()
-                .justify_center()
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(700.0))
-                        .max_h(px(520.0))
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(14.0))
-                        .rounded(px(12.0))
-                        .bg(move || theme().popover)
-                        .border(px(1.0))
-                        .border_color(move || theme().border)
-                        .shadow_lg()
-                        .child(header)
-                        .child(body),
-                )
-                .into_element()
+                view()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .bg(move || theme().background.opacity(0.96))
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .px(px(16.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(520.0))
+                            .flex_col()
+                            .gap(px(12.0))
+                            .p(px(16.0))
+                            .rounded(px(12.0))
+                            .bg(move || theme().popover)
+                            .border(px(1.0))
+                            .border_color(move || theme().border)
+                            .shadow_lg()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        text("AI 设置")
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(bar_button("关闭", close)),
+                            )
+                            .child(settings_form),
+                    )
+                    .into_element()
+            }
         }))
         .child(dynamic({
             let recompute = recompute_quick.clone();

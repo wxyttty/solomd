@@ -11,8 +11,6 @@ use serde::Serialize;
 
 use crate::settings::AiSettings;
 
-const KEYRING_SERVICE: &str = "solomd";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Rewrite,
@@ -102,8 +100,15 @@ pub fn start(settings: AiSettings, request: AiRequest) -> Receiver<AiEvent> {
 }
 
 fn run(settings: &AiSettings, request: &AiRequest, tx: &Sender<AiEvent>) -> Result<(), String> {
-    let key = read_key(&settings.provider)?;
-    run_with_key(settings, request, &key, tx)
+    eprintln!(
+        "[ai-run] key={} url={}",
+        settings.api_key.len(),
+        settings.base_url
+    );
+    if settings.api_key.trim().is_empty() {
+        return Err("尚未设置 API key".into());
+    }
+    run_with_key(settings, request, &settings.api_key, tx)
 }
 
 fn run_with_key(
@@ -156,6 +161,10 @@ fn run_with_key(
     use std::io::BufRead;
     for line in reader.lines() {
         let line = line.map_err(|e| format!("读取响应失败：{e}"))?;
+        eprintln!(
+            "[ai-run] line {:?}",
+            line.chars().take(40).collect::<String>()
+        );
         let Some(data) = line.trim().strip_prefix("data:") else {
             continue;
         };
@@ -209,36 +218,6 @@ fn truncate(text: &str, max: usize) -> String {
         return text.to_string();
     }
     text.chars().take(max).collect::<String>() + "…"
-}
-
-fn entry(provider: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYRING_SERVICE, &format!("ai-{provider}"))
-        .map_err(|e| format!("打开钥匙串失败：{e}"))
-}
-
-pub fn read_key(provider: &str) -> Result<String, String> {
-    match entry(provider)?.get_password() {
-        Ok(key) if !key.trim().is_empty() => Ok(key),
-        Ok(_) => Err(format!("{provider} 的 API key 为空")),
-        Err(keyring::Error::NoEntry) => Err(format!("尚未设置 {provider} 的 API key")),
-        Err(e) => Err(format!("读取 {provider} 的 API key 失败：{e}")),
-    }
-}
-
-pub fn save_key(provider: &str, key: &str) -> Result<(), String> {
-    entry(provider)?
-        .set_password(key)
-        .map_err(|e| format!("保存 API key 失败：{e}"))
-}
-
-pub fn has_key(provider: &str) -> bool {
-    entry(provider)
-        .and_then(|e| match e.get_password() {
-            Ok(key) => Ok(!key.trim().is_empty()),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(e) => Err(format!("{e}")),
-        })
-        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -295,6 +274,7 @@ mod tests {
             provider: "test".into(),
             base_url: format!("http://{addr}/v1"),
             model: "test-model".into(),
+            api_key: String::new(),
             temperature: 0.0,
         };
         let (tx, rx) = channel();

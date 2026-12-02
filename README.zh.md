@@ -20,7 +20,7 @@
 - **文件安全**：每 2 秒检查磁盘 mtime；文件被其他工具修改时，干净的文档自动重载，有未保存修改时提示并暂停自动保存；保存前还会校验磁盘版本，冲突时拒绝覆盖，可从文件菜单重新载入。
 - **中文细节**：编辑菜单可修复 `**（重点）**` 这类 CommonMark 不识别、紧贴中文括号的加粗写法。
 - **状态栏**：光标行列、字数、字符数、行数、阅读时间。
-- **AI 写作**：选中文字弹出 AI 菜单；续写用光标前的文本作上下文；结果流式显示，可替换、插入、复制、重试、停止。只接 OpenAI 兼容接口，API key 存系统钥匙串。
+- **AI 写作**：选中文字后可右键或从 AI 菜单选择改写/续写/翻译/格式化/润色；续写用光标前的文本作上下文。结果直接写回原文位置，先显示「拒绝 / 接受 / 继续」复核条，接受才落盘。只接 OpenAI 兼容接口；API key 存本机 `settings.json`（权限 0600），不写日志，也不使用系统钥匙串。AI 设置是独立弹窗，不会在打开 AI 面板时强制出现。
 
 ## 不做什么
 
@@ -57,7 +57,7 @@ nsh package --target macos
 1. 启动 `solomd`，或执行 `solomd path/to/note.md`。
 2. 直接输入；`⌘S` 保存，`⌘O` 打开，`⌘N` 新建。
 3. 选中一段文字，点浮出的「AI 写作」，选择动作。
-4. 首次使用 AI 前，在 AI 设置里填 provider、base URL、模型和 API key。
+4. 首次使用 AI 前，从 AI 面板的「设置」或 AI 菜单打开独立设置窗口，填 provider、base URL、模型和 API key。
 5. `⌘⇧1` 打开最近文件与大纲；`⌘/` 切换源码模式。
 6. `⌘F` 查找替换，`⌘P` 快速打开最近文件，`⌘T` 新建标签页，`⌘W` 关闭标签页；文件菜单可导出 HTML/PDF/Word/ePub/LaTeX。
 7. 查看菜单或标题栏按钮可切换专注模式与打字机模式；快捷键分别是 `⌘⇧F` 和 `⌘⇧T`。
@@ -76,7 +76,7 @@ nsh/
   src/lib.rs      应用骨架、标题栏、侧栏、状态栏、AI 浮层
   src/document.rs 文档模型、Markdown/front matter/图片路径、原子保存
   src/settings.rs 最近文件、阅读宽度、外观、AI 连接信息
-  src/ai.rs       OpenAI 兼容流式客户端、五项动作提示词、钥匙串
+  src/ai.rs       OpenAI 兼容流式客户端、五项动作提示词
   src/highlight.rs syntect 代码块高亮（RichEditor decorations）
   src/mermaid.rs  Mermaid 围栏 ↔ atom 节点、SVG 渲染
   src/export.rs   HTML 导出、pandoc/typst PDF 导出

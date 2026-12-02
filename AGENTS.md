@@ -58,7 +58,7 @@
 ## AI
 
 - 只接 OpenAI 兼容的 `/chat/completions`；base URL 必须可配置。
-- API key 必须存系统钥匙串（service=`solomd`，user=`ai-{provider}`）；不得写进 `settings.json` 或日志。
+- API key 必须存本机 `settings.json` 的 `ai.api_key`，保存时把文件权限设为 0600；不得写日志，不得调用系统钥匙串。
 - 请求必须在后台线程执行；引擎线程只轮询 channel，不得阻塞。
 - AI 结果必须可替换、插入、复制；空选区时除续写外必须先提示选中文字。
 - 只发选区或续写上下文；不得把整篇文档发给未配置的供应商。

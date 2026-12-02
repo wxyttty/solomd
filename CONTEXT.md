@@ -15,9 +15,9 @@
 | AI 动作 | 改写、续写、翻译、格式化、润色五项写作操作 |
 | AI 目标 | 触发 AI 的位置：有选区时是选区，续写时是光标前的文本 |
 | AI 预览 | AI 流式输出在底部浮层中的结果；可替换、插入、复制、重试、停止 |
-| provider | AI 供应商名称；同时作为钥匙串条目的后缀（`ai-{provider}`） |
+| provider | AI 供应商名称 |
 | base URL | OpenAI 兼容服务的根地址；请求打到 `<base>/chat/completions` |
-| 钥匙串 | macOS 系统钥匙串；AI API key 只存这里，不写设置文件 |
+| 本机密钥 | AI API key 存在 `settings.json` 的 `ai.api_key`，文件权限 0600；不用系统钥匙串 |
 | 设置 | `~/Library/Application Support/solomd/settings.json`；最近文件、阅读宽度、外观、AI 连接信息 |
 | 专注模式 | 只让当前块保持不透明，其余块降低透明度的排版模式 |
 | NSH | Longbridge 的 Native Shell，Rust 原生 UI 框架；本产品固定 0.7.2 |

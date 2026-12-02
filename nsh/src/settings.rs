@@ -11,10 +11,13 @@ const MAX_RECENT: usize = 12;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AiSettings {
-    /// 展示名，同时作为钥匙串条目的后缀（`ai-{provider}`）。
+    /// 展示名。
     pub provider: String,
     pub base_url: String,
     pub model: String,
+    /// 只存在本机设置文件里，权限 0600；不使用系统钥匙串。
+    #[serde(default)]
+    pub api_key: String,
     pub temperature: f32,
 }
 
@@ -24,6 +27,7 @@ impl Default for AiSettings {
             provider: "DeepSeek".into(),
             base_url: "https://api.deepseek.com/v1".into(),
             model: "deepseek-chat".into(),
+            api_key: String::new(),
             temperature: 0.3,
         }
     }
@@ -115,6 +119,11 @@ impl Settings {
         };
         let tmp = dir.join("settings.json.tmp");
         if std::fs::write(&tmp, raw).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
             let _ = std::fs::rename(tmp, path);
         }
     }

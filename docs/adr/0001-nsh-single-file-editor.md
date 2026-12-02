@@ -14,7 +14,7 @@
 1. 新建 `nsh/` 工程，纯 Rust，使用 NSH 0.7.2 stable。
 2. 编辑器使用 NSH `RichEditor`，不引入 WebView、QuickJS 或第二套富文本编辑器。
 3. 文档模型围绕单个 `.md`：不要求文件夹、不建 vault、不做索引。
-4. AI 只接 OpenAI 兼容 `/chat/completions`，key 存系统钥匙串。
+4. AI 只接 OpenAI 兼容 `/chat/completions`，key 存本机 `settings.json`（0600），避免系统钥匙串授权弹窗。
 5. 旧 Tauri/GPUI 代码归档到分支 `archive/pre-nsh`，从主工作区移除。
 
 ## 备选方案
@@ -25,7 +25,7 @@
 
 ## 后果
 
-- 首版获得原生输入、IME、系统菜单、钥匙串与单文件启动；没有 JS 运行时。
+- 首版获得原生输入、IME、系统菜单与单文件启动；没有 JS 运行时。
 - NSH 仍是 0.7.x，`RichEditor` 缺少数学公式、Mermaid 与代码高亮；这些要在 app 层用 node view、decoration 或后续扩展补齐。
 - 首版只验证 macOS；Windows/Linux 需要后续实机验证。
 - 旧功能与旧文档不再维护；需要查阅时使用 `archive/pre-nsh` 分支。

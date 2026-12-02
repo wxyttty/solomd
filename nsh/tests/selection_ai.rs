@@ -9,7 +9,11 @@ fn selection_shows_ai_bubble_and_opens_panel() {
     app.press_key("mod+a").unwrap();
     app.wait_for("AI 写作").unwrap();
     app.press("AI 写作").unwrap();
-    // 没有 key 时先落到设置页；有 key 时直接是动作面板。
+    // AI 面板先出现；设置是单独入口。
+    app.wait_for("尚未配置 API key；点「设置」填写后再使用 AI。")
+        .unwrap();
+    app.press("设置").unwrap();
+    app.wait_for("AI 设置").unwrap();
     app.wait_for("API Key").unwrap();
     app.wait_for("供应商").unwrap();
 }

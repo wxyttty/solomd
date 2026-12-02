@@ -20,7 +20,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **File safety**: checks disk mtime every 2 seconds. A clean document reloads when another tool changes it; unsaved edits get a notice and pause autosave. Saving checks the disk version first and refuses to overwrite a conflicting file; File → Reload discards local edits after confirmation.
 - **CJK detail**: Edit → Fix CJK emphasis rewrites `**（重点）**`, which CommonMark refuses, to `（**重点**）`.
 - **Status bar**: cursor line/column, words, characters, lines, and reading time.
-- **AI writing**: select text to get an AI menu. Continue uses the text before the cursor as context. Streamed results can replace, insert, copy, retry, or stop. Only OpenAI-compatible endpoints are supported; API keys live in the system keychain.
+- **AI writing**: select text and use the right-click menu or the AI menu for rewrite, continue, translate, format or polish. Continue uses the text before the cursor as context. The result is written back in place and shown with a “Reject / Accept / Continue” review bar; only Accept persists it. Only OpenAI-compatible endpoints are supported; API keys live in the local `settings.json` with mode 0600, never in logs and never in the system keychain. AI settings are a separate window and never block opening the AI panel.
 
 ## What this is not
 
@@ -57,7 +57,7 @@ nsh package --target macos
 1. Run `solomd`, or `solomd path/to/note.md`.
 2. Type. `⌘S` saves, `⌘O` opens, `⌘N` creates a document.
 3. Select text and press the floating “AI writing” button.
-4. Before the first AI request, fill in provider, base URL, model, and API key in AI settings.
+4. Before the first AI request, open AI settings from the AI panel’s “Settings” button or the AI menu, and fill in provider, base URL, model, and API key.
 5. `⌘⇧1` opens recent files and the outline; `⌘/` switches source mode.
 6. `⌘F` finds and replaces; `⌘P` opens recent files; `⌘T` opens a tab and `⌘W` closes it; the File menu exports HTML/PDF/Word/ePub/LaTeX.
 7. The View menu or the toolbar buttons switch focus mode and typewriter mode; the shortcuts are `⌘⇧F` and `⌘⇧T`.
@@ -76,7 +76,7 @@ nsh/
   src/lib.rs      app shell, title bar, sidebar, status bar, AI overlay
   src/document.rs document model, Markdown/front matter/image paths, atomic save
   src/settings.rs recent files, reading width, appearance, AI connection
-  src/ai.rs       OpenAI-compatible streaming client, prompts, keychain
+  src/ai.rs       OpenAI-compatible streaming client and prompts
   src/highlight.rs syntect code highlighting through RichEditor decorations
   src/mermaid.rs  Mermaid fence ↔ atom node, SVG rendering
   src/export.rs   HTML export, pandoc/typst PDF export
