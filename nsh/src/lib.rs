@@ -1255,8 +1255,10 @@ pub fn App() -> impl IntoElement {
     current_window().set(attributes);
 
     if ACTIVATION_SCHEDULED.set(()).is_ok() {
-        // 启动后把应用带到前台；Finder/Open With 可能把应用启动在后台。
-        set_timeout(Duration::from_millis(500), activate_app);
+        // 启动后把应用带到前台；打包启动较慢时窗口可能还没创建，重复几次。
+        for delay in [300, 900, 1800, 3000] {
+            set_timeout(Duration::from_millis(delay), activate_app);
+        }
     }
 
     // 关窗时保存所有标签页；未命名且有改动则留在窗口。
