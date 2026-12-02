@@ -17,7 +17,6 @@ fn untitled_dirty_document_survives_recent_open_in_a_new_tab() {
     let mut app = Headless::start(EngineConfig::new(Root::of::<solomd::App>())).unwrap();
     app.wait_for("未命名").unwrap();
     app.type_text("editor", "脏内容").unwrap();
-    app.press("最近").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(300));
     let name = path.file_name().unwrap().to_string_lossy().to_string();
     app.wait_for(&name).unwrap();

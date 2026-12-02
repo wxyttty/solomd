@@ -4,7 +4,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 
 ## What works
 
-- **Single-file launch**: `solomd note.md` opens the file directly. Open, Save As, and recent files are available in the app.
+- **Single-file launch**: `solomd note.md` opens the file directly. Open, Save As, and recent files are available in the app. The start page shows recents and the outline; opening a named document collapses the sidebar, and the “Recents” button in the title bar toggles it at any time.
 - **WYSIWYG editing**: headings, paragraphs, emphasis, strike, inline code, links, quotes, ordered/unordered/task lists, code blocks, tables, images, and horizontal rules.
 - **Source mode**: `⌘/` switches between the rich document and raw Markdown. Front matter and line endings survive the round trip.
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.

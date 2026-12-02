@@ -165,6 +165,7 @@ pub fn App() -> impl IntoElement {
         settings.borrow().save();
     }
 
+    let start_page = initial_doc.path.is_none();
     let doc = Rc::new(RefCell::new(initial_doc));
     let doc_path = signal(doc.borrow().path.clone());
     let last_path = signal(doc.borrow().path.clone());
@@ -173,7 +174,8 @@ pub fn App() -> impl IntoElement {
     let outline = signal(doc.borrow().outline());
     let stats = signal(doc.borrow().word_stats());
     let recent = signal(settings.borrow().recent.clone());
-    let sidebar = signal(settings.borrow().show_sidebar);
+    // 启动页显示最近/大纲；打开有路径的文档后自动收起，仍可用「最近」按钮展开。
+    let sidebar = signal(start_page);
     let focus_mode = signal(settings.borrow().focus_mode);
     let typewriter = signal(settings.borrow().typewriter);
     let editor_scroll = element_ref();
@@ -358,6 +360,7 @@ pub fn App() -> impl IntoElement {
             }
             active_tab.set(index);
             tab_generation.update(|generation| *generation += 1);
+            sidebar.set(doc.borrow().path.is_none());
             source_mode.set(target_source);
             if target_source {
                 source_text.set(doc.borrow().current_markdown().unwrap_or_default().into());
@@ -426,6 +429,7 @@ pub fn App() -> impl IntoElement {
                 *doc.borrow_mut() = Document::new();
                 tabs.borrow_mut().push(TabState::new(None));
                 active_tab.set(0);
+                sidebar.set(true);
             } else {
                 let next = index.min(tabs.borrow().len() - 1);
                 let (target, scroll, source) = {
@@ -441,6 +445,7 @@ pub fn App() -> impl IntoElement {
                 active_tab.set(next);
                 next_scroll = scroll;
                 next_source = source;
+                sidebar.set(doc.borrow().path.is_none());
             }
             tab_generation.update(|generation| *generation += 1);
             source_mode.set(next_source);
@@ -648,6 +653,7 @@ pub fn App() -> impl IntoElement {
                     settings.borrow_mut().touch_recent(&path);
                     settings.borrow().save();
                     recent.set(settings.borrow().recent.clone());
+                    sidebar.set(false);
                     external_conflict.set(false);
                     message.set(None);
                     refresh();
@@ -2475,15 +2481,24 @@ pub fn App() -> impl IntoElement {
                 .flex_1()
                 .flex_row()
                 .overflow_hidden()
-                .when(sidebar.get(), |el| {
-                    el.child(sidebar_view(
-                        outline,
-                        recent,
-                        doc_path,
-                        open_doc.clone(),
-                        doc.clone(),
-                    ))
-                })
+                .child(dynamic({
+                    let open_doc = open_doc.clone();
+                    let doc = doc.clone();
+                    move || {
+                        if sidebar.get() {
+                            sidebar_view(
+                                outline,
+                                recent,
+                                doc_path,
+                                open_doc.clone(),
+                                doc.clone(),
+                            )
+                            .into_element()
+                        } else {
+                            view().into_element()
+                        }
+                    }
+                }))
                 .child(
                     view()
                         .flex_1()
