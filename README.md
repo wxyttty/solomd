@@ -13,7 +13,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Export and print**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact; Print Preview makes a PDF and hands it to the system viewer.
 - **Tabs**: several documents share one window; opening a file, `⌘T`, or the tab bar `+` adds a tab. Closing a tab saves documents that have a path. Each tab keeps its own undo history, scroll position and source mode; reopening the active file does not add a duplicate tab. Named tabs and the active tab are restored on the next launch; launching with a file argument opens only that file.
 - **Themes**: Warm Paper, Graphite, and Celadon are built in; the View menu can import an NSH theme JSON.
-- **Insert and tables**: the Insert menu adds images, a 3×3 table, or a TOC; the Table menu adds/deletes rows and columns, merges/splits cells, toggles the header row, or deletes the table.
+- **Insert and tables**: the Insert menu adds images, a 3×3 table, or a TOC; clicking a table’s row or column handle opens the built-in menu to add/delete, merge/split cells, toggle the header row, or delete the table.
 - **Footnotes**: `[^id]` and `[^id]: text` become a reference and a definition at the end; pressing the reference jumps to it, and saving restores Markdown.
 - **Code and images**: a code block shows its language and a copy button; pressing an image opens an in-app lightbox closed with Esc or “Close”.
 - **Find and jump**: `⌘F` find and replace (case toggle, previous/next, replace all); `⌘P` filters recent files; `⌘⇧1` opens the outline and recents.

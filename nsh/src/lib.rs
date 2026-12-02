@@ -34,7 +34,8 @@ use nsh_base::editor::{EditorClasses, editor};
 use nsh_base::input;
 use nsh_base::rich_editor::extensions::history;
 use nsh_base::rich_editor::view::{
-    RichEditorChange, RichEditorClasses, RichEditorPastedFiles, RichEditorSelection, rich_editor,
+    RichEditorChange, RichEditorClasses, RichEditorPastedFiles, RichEditorSelection,
+    RichEditorTableMenu, rich_editor,
 };
 use nsh_base::theme;
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
@@ -1000,6 +1001,73 @@ pub fn App() -> impl IntoElement {
     let table_split = table_command(doc.clone(), message, refresh.clone(), "splitCell");
     let table_delete = table_command(doc.clone(), message, refresh.clone(), "deleteTable");
 
+    let table_menu: Rc<dyn Fn(&RichEditorTableMenu)> = Rc::new({
+        let table_row_before = table_row_before.clone();
+        let table_row_after = table_row_after.clone();
+        let table_delete_row = table_delete_row.clone();
+        let table_column_before = table_column_before.clone();
+        let table_column_after = table_column_after.clone();
+        let table_delete_column = table_delete_column.clone();
+        let table_header = table_header.clone();
+        let table_merge = table_merge.clone();
+        let table_split = table_split.clone();
+        let table_delete = table_delete.clone();
+        move |menu: &RichEditorTableMenu| {
+            let mut items = Vec::new();
+            if menu.row.is_some() {
+                items.push(MenuItem::new("上方插入行").on_select({
+                    let run = table_row_before.clone();
+                    move || run()
+                }));
+                items.push(MenuItem::new("下方插入行").on_select({
+                    let run = table_row_after.clone();
+                    move || run()
+                }));
+                items.push(MenuItem::new("删除行").on_select({
+                    let run = table_delete_row.clone();
+                    move || run()
+                }));
+            }
+            if menu.column.is_some() {
+                if !items.is_empty() {
+                    items.push(MenuItem::separator());
+                }
+                items.push(MenuItem::new("左侧插入列").on_select({
+                    let run = table_column_before.clone();
+                    move || run()
+                }));
+                items.push(MenuItem::new("右侧插入列").on_select({
+                    let run = table_column_after.clone();
+                    move || run()
+                }));
+                items.push(MenuItem::new("删除列").on_select({
+                    let run = table_delete_column.clone();
+                    move || run()
+                }));
+            }
+            if !items.is_empty() {
+                items.push(MenuItem::separator());
+            }
+            items.push(MenuItem::new("切换表头行").on_select({
+                let run = table_header.clone();
+                move || run()
+            }));
+            items.push(MenuItem::new("合并单元格").on_select({
+                let run = table_merge.clone();
+                move || run()
+            }));
+            items.push(MenuItem::new("拆分单元格").on_select({
+                let run = table_split.clone();
+                move || run()
+            }));
+            items.push(MenuItem::new("删除表格").on_select({
+                let run = table_delete.clone();
+                move || run()
+            }));
+            std::mem::drop(popup_menu_at(items, menu.bounds.origin));
+        }
+    });
+
     let toggle_sidebar: Rc<dyn Fn()> = Rc::new({
         let settings = settings.clone();
         move || {
@@ -1791,23 +1859,6 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("图片…").on_select(move || insert_image()),
                     MenuItem::new("表格").on_select(move || insert_table()),
                     MenuItem::new("目录").on_select(move || insert_toc()),
-                ],
-            ),
-            MenuItem::submenu(
-                "表格",
-                vec![
-                    MenuItem::new("上方插入行").on_select(move || table_row_before()),
-                    MenuItem::new("下方插入行").on_select(move || table_row_after()),
-                    MenuItem::new("删除行").on_select(move || table_delete_row()),
-                    MenuItem::separator(),
-                    MenuItem::new("左侧插入列").on_select(move || table_column_before()),
-                    MenuItem::new("右侧插入列").on_select(move || table_column_after()),
-                    MenuItem::new("删除列").on_select(move || table_delete_column()),
-                    MenuItem::separator(),
-                    MenuItem::new("切换表头行").on_select(move || table_header()),
-                    MenuItem::new("合并单元格").on_select(move || table_merge()),
-                    MenuItem::new("拆分单元格").on_select(move || table_split()),
-                    MenuItem::new("删除表格").on_select(move || table_delete()),
                 ],
             ),
             MenuItem::submenu(
@@ -2658,6 +2709,12 @@ pub fn App() -> impl IntoElement {
                                                                     }
                                                                     refresh();
                                                                 }
+                                                            }
+                                                        })
+                                                        .on_table_menu({
+                                                            let show_table_menu = table_menu.clone();
+                                                            move |menu: &RichEditorTableMenu| {
+                                                                show_table_menu(menu)
                                                             }
                                                         })
                                                         .on_selection_change({
