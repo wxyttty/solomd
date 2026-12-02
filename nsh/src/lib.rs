@@ -176,6 +176,7 @@ pub fn App() -> impl IntoElement {
     let ai_review = signal(false);
     let ai_target_from = signal(0usize);
     let ai_target_to = signal(0usize);
+    let ai_owner = nsh_core::element::Owner::current();
 
     let initial_tab_path = doc.borrow().path.clone();
     let initial_tab_dirty = doc.borrow().dirty;
@@ -1023,7 +1024,8 @@ pub fn App() -> impl IntoElement {
             } else {
                 (from, to)
             };
-            match doc.borrow_mut().replace_selection(from, to, &text) {
+            let result = doc.borrow_mut().replace_selection(from, to, &text);
+            match result {
                 Ok(()) => {
                     ai_review.set(true);
                     ai_open.set(false);
@@ -1089,35 +1091,37 @@ pub fn App() -> impl IntoElement {
                 },
             );
             let apply_preview = apply_preview.clone();
-            spawn(async move {
-                loop {
-                    if ai_gen.get_untracked() != generation {
-                        break;
-                    }
-                    match rx.try_recv() {
-                        Ok(AiEvent::Delta(delta)) => {
-                            ai_result.update(|result| result.push_str(&delta))
-                        }
-                        Ok(AiEvent::Done) => {
-                            ai_state.set(AiState::Done);
-                            apply_preview();
+            ai_owner.run(|| {
+                spawn(async move {
+                    loop {
+                        if ai_gen.get_untracked() != generation {
                             break;
                         }
-                        Ok(AiEvent::Failed(error)) => {
-                            ai_error.set(Some(error));
-                            ai_state.set(AiState::Failed);
-                            break;
-                        }
-                        Err(TryRecvError::Empty) => timer(Duration::from_millis(30)).await,
-                        Err(TryRecvError::Disconnected) => {
-                            if ai_state.get_untracked() == AiState::Running {
-                                ai_error.set(Some("AI 连接中断".into()));
-                                ai_state.set(AiState::Failed);
+                        match rx.try_recv() {
+                            Ok(AiEvent::Delta(delta)) => {
+                                ai_result.update(|result| result.push_str(&delta))
                             }
-                            break;
+                            Ok(AiEvent::Done) => {
+                                ai_state.set(AiState::Done);
+                                apply_preview();
+                                break;
+                            }
+                            Ok(AiEvent::Failed(error)) => {
+                                ai_error.set(Some(error));
+                                ai_state.set(AiState::Failed);
+                                break;
+                            }
+                            Err(TryRecvError::Empty) => timer(Duration::from_millis(30)).await,
+                            Err(TryRecvError::Disconnected) => {
+                                if ai_state.get_untracked() == AiState::Running {
+                                    ai_error.set(Some("AI 连接中断".into()));
+                                    ai_state.set(AiState::Failed);
+                                }
+                                break;
+                            }
                         }
                     }
-                }
+                });
             });
         }
     });

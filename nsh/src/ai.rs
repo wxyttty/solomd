@@ -100,11 +100,6 @@ pub fn start(settings: AiSettings, request: AiRequest) -> Receiver<AiEvent> {
 }
 
 fn run(settings: &AiSettings, request: &AiRequest, tx: &Sender<AiEvent>) -> Result<(), String> {
-    eprintln!(
-        "[ai-run] key={} url={}",
-        settings.api_key.len(),
-        settings.base_url
-    );
     if settings.api_key.trim().is_empty() {
         return Err("尚未设置 API key".into());
     }
@@ -161,10 +156,6 @@ fn run_with_key(
     use std::io::BufRead;
     for line in reader.lines() {
         let line = line.map_err(|e| format!("读取响应失败：{e}"))?;
-        eprintln!(
-            "[ai-run] line {:?}",
-            line.chars().take(40).collect::<String>()
-        );
         let Some(data) = line.trim().strip_prefix("data:") else {
             continue;
         };

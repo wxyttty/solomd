@@ -3,6 +3,11 @@ use nsh_testing::Headless;
 
 #[test]
 fn selection_shows_ai_bubble_and_opens_panel() {
+    let original = solomd::settings::Settings::load();
+    let mut settings = original.clone();
+    settings.ai.api_key.clear();
+    settings.save();
+
     let mut app = Headless::start(EngineConfig::new(Root::of::<solomd::App>())).unwrap();
     app.wait_for("未命名").unwrap();
     app.type_text("editor", "hello world").unwrap();
@@ -16,6 +21,7 @@ fn selection_shows_ai_bubble_and_opens_panel() {
     app.wait_for("AI 设置").unwrap();
     app.wait_for("API Key").unwrap();
     app.wait_for("供应商").unwrap();
+    original.save();
 }
 
 #[test]
