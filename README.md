@@ -11,7 +11,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Code, diagrams, and math**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view; `[toc]` becomes a clickable outline; `$...$` and `$$...$$` render through RaTeX. Source mode edits fences and TeX source.
 - **Typography**: centered reading column, light/dark/system appearance, focus mode that dims every block except the one being edited (`⌘⇧F` or the “Focus” toolbar button), typewriter mode that keeps the caret line around 42% from the top (`⌘⇧T` or the “Typewriter” button), and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
 - **Export and print**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact; Print Preview makes a PDF and hands it to the system viewer.
-- **Tabs**: several documents share one window; opening a file, `⌘T`, or the tab bar `+` adds a tab. Closing a tab saves documents that have a path.
+- **Tabs**: several documents share one window; opening a file, `⌘T`, or the tab bar `+` adds a tab. Closing a tab saves documents that have a path. Each tab keeps its own undo history, scroll position and source mode; reopening the active file does not add a duplicate tab.
 - **Themes**: Warm Paper, Graphite, and Celadon are built in; the View menu can import an NSH theme JSON.
 - **Insert and tables**: the Insert menu adds images, a 3×3 table, or a TOC; the Table menu adds/deletes rows and columns, merges/splits cells, toggles the header row, or deletes the table.
 - **Footnotes**: `[^id]` and `[^id]: text` become a reference and a definition at the end; pressing the reference jumps to it, and saving restores Markdown.
@@ -20,7 +20,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **File safety**: checks disk mtime every 2 seconds. A clean document reloads when another tool changes it; unsaved edits get a notice and pause autosave. Saving checks the disk version first and refuses to overwrite a conflicting file; File → Reload discards local edits after confirmation.
 - **CJK detail**: Edit → Fix CJK emphasis rewrites `**（重点）**`, which CommonMark refuses, to `（**重点**）`.
 - **Status bar**: cursor line/column, words, characters, lines, and reading time.
-- **AI writing**: select text and use the right-click menu or the AI menu for rewrite, continue, translate, format or polish. Continue uses the text before the cursor as context. The result is shown in place as an “Original / AI suggestion” review block; Accept replaces the original and Reject keeps it. Only OpenAI-compatible endpoints are supported; API keys live in the local `settings.json` with mode 0600, never in logs and never in the system keychain. AI settings are a separate window and never block opening the AI panel.
+- **AI writing**: select text and use the right-click menu or the AI menu for rewrite, continue, translate, format or polish. Continue uses the text before the cursor as context. The result is shown in place as an “Original / AI suggestion” review block; Accept replaces the original and Reject undoes the insertion to restore the original formatting. The document is read-only while the review is open, and AI generation or review blocks tab switching, closing and reloading. Only OpenAI-compatible endpoints are supported; API keys live in the local `settings.json` with mode 0600, never in logs and never in the system keychain. AI settings are a separate window and never block opening the AI panel.
 
 ## What this is not
 
@@ -95,7 +95,7 @@ docs/adr/         architecture decisions
 
 - macOS is verified: compile, unit tests, UI tests, and a real window launch.
 - Windows/Linux are kept buildable in direction but are not verified yet.
-- The native print dialog is not exposed by NSH, so printing goes through Print Preview; Mermaid, math, and footnotes are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/LaTeX typeset it through pandoc. Each tab keeps its own `Document` and history, so undo/redo still works after switching; scroll position and source mode are not restored per tab.
+- The native print dialog is not exposed by NSH, so printing goes through Print Preview; Mermaid, math, and footnotes are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/LaTeX typeset it through pandoc. Each tab keeps its own `Document` and history, so undo/redo, scroll position and source mode survive switching.
 
 ## License and credits
 

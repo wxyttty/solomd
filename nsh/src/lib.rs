@@ -65,6 +65,20 @@ enum AiState {
 struct TabState {
     /// 非活动标签持有自己的 Document；活动标签的 Document 在 App 的 `doc` 里。
     doc: Option<Document>,
+    /// 切换标签时保留外层滚动位置。
+    scroll: f32,
+    /// 切换标签时保留源码模式。
+    source: bool,
+}
+
+impl TabState {
+    fn new(doc: Option<Document>) -> Self {
+        Self {
+            doc,
+            scroll: 0.0,
+            source: false,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -180,9 +194,12 @@ pub fn App() -> impl IntoElement {
     let ai_original = signal(String::new());
     let ai_owner = nsh_core::element::Owner::current();
 
+    let ai_busy: Rc<dyn Fn() -> bool> =
+        Rc::new(move || ai_state.get_untracked() == AiState::Running || ai_review.get_untracked());
+
     let initial_tab_path = doc.borrow().path.clone();
     let initial_tab_dirty = doc.borrow().dirty;
-    let tabs = Rc::new(RefCell::new(vec![TabState { doc: None }]));
+    let tabs = Rc::new(RefCell::new(vec![TabState::new(None)]));
     let active_tab = signal(0usize);
     let tab_generation = signal(0u64);
     let tab_views = signal(vec![TabView {
@@ -237,32 +254,43 @@ pub fn App() -> impl IntoElement {
         let tabs = tabs.clone();
         let refresh = refresh.clone();
         let refresh_tab_views = refresh_tab_views.clone();
+        let ai_busy = ai_busy.clone();
         move |index: usize| {
             if index == active_tab.get_untracked() {
                 return;
             }
-            if source_mode.get_untracked()
-                && let Err(error) = doc.borrow_mut().end_source()
-            {
-                message.set(Some(error));
+            if ai_busy() {
+                message.set(Some("先完成或取消当前 AI 请求".into()));
                 return;
             }
-            let target = tabs
-                .borrow_mut()
-                .get_mut(index)
-                .and_then(|tab| tab.doc.take());
-            let Some(target) = target else {
-                return;
-            };
             let old = active_tab.get_untracked();
+            if let Some(tab) = tabs.borrow_mut().get_mut(old) {
+                tab.scroll = scroll_offset.get_untracked();
+                tab.source = source_mode.get_untracked();
+            }
+            let (target, target_scroll, target_source) = {
+                let mut list = tabs.borrow_mut();
+                let Some(tab) = list.get_mut(index) else {
+                    return;
+                };
+                let Some(target) = tab.doc.take() else {
+                    return;
+                };
+                (target, tab.scroll, tab.source)
+            };
             let current = std::mem::replace(&mut *doc.borrow_mut(), target);
             if let Some(tab) = tabs.borrow_mut().get_mut(old) {
                 tab.doc = Some(current);
             }
             active_tab.set(index);
             tab_generation.update(|generation| *generation += 1);
-            source_mode.set(false);
-            source_text.set(SharedString::default());
+            source_mode.set(target_source);
+            if target_source {
+                source_text.set(doc.borrow().current_markdown().unwrap_or_default().into());
+            } else {
+                source_text.set(SharedString::default());
+            }
+            scroll_offset.set(target_scroll);
             find_open.set(false);
             find_matches.set(Vec::new());
             find_active.set(0);
@@ -274,6 +302,10 @@ pub fn App() -> impl IntoElement {
             refresh();
             refresh_tab_views();
             doc.borrow().session.focus();
+            // 等新编辑器完成布局后再恢复外层滚动位置。
+            set_timeout(Duration::from_millis(80), move || {
+                editor_scroll.scroll_to(point(px(0.0), px(target_scroll.max(0.0))), false);
+            });
         }
     });
 
@@ -287,7 +319,12 @@ pub fn App() -> impl IntoElement {
         let tabs = tabs.clone();
         let refresh = refresh.clone();
         let refresh_tab_views = refresh_tab_views.clone();
+        let ai_busy = ai_busy.clone();
         move || {
+            if ai_busy() {
+                message.set(Some("先完成或取消当前 AI 请求".into()));
+                return;
+            }
             if source_mode.get_untracked()
                 && let Err(error) = doc.borrow_mut().end_source()
             {
@@ -309,23 +346,36 @@ pub fn App() -> impl IntoElement {
             }
             let index = active_tab.get_untracked();
             tabs.borrow_mut().remove(index);
+            let mut next_scroll = 0.0;
+            let mut next_source = false;
             if tabs.borrow().is_empty() {
                 *doc.borrow_mut() = Document::new();
-                tabs.borrow_mut().push(TabState { doc: None });
+                tabs.borrow_mut().push(TabState::new(None));
                 active_tab.set(0);
             } else {
                 let next = index.min(tabs.borrow().len() - 1);
-                let target = tabs
-                    .borrow_mut()
-                    .get_mut(next)
-                    .and_then(|tab| tab.doc.take())
-                    .expect("inactive tab document");
+                let (target, scroll, source) = {
+                    let mut list = tabs.borrow_mut();
+                    let tab = list.get_mut(next).expect("inactive tab");
+                    (
+                        tab.doc.take().expect("inactive tab document"),
+                        tab.scroll,
+                        tab.source,
+                    )
+                };
                 *doc.borrow_mut() = target;
                 active_tab.set(next);
+                next_scroll = scroll;
+                next_source = source;
             }
             tab_generation.update(|generation| *generation += 1);
-            source_mode.set(false);
-            source_text.set(SharedString::default());
+            source_mode.set(next_source);
+            if next_source {
+                source_text.set(doc.borrow().current_markdown().unwrap_or_default().into());
+            } else {
+                source_text.set(SharedString::default());
+            }
+            scroll_offset.set(next_scroll);
             find_open.set(false);
             find_matches.set(Vec::new());
             find_active.set(0);
@@ -336,6 +386,9 @@ pub fn App() -> impl IntoElement {
             revision.update(|revision| *revision += 1);
             refresh();
             refresh_tab_views();
+            set_timeout(Duration::from_millis(80), move || {
+                editor_scroll.scroll_to(point(px(0.0), px(next_scroll.max(0.0))), false);
+            });
         }
     });
 
@@ -382,7 +435,16 @@ pub fn App() -> impl IntoElement {
         let load_tab = load_tab.clone();
         let switch_tab = switch_tab.clone();
         let refresh_tab_views = refresh_tab_views.clone();
+        let ai_busy = ai_busy.clone();
         move |path: PathBuf| {
+            if ai_busy() {
+                message.set(Some("先完成或取消当前 AI 请求".into()));
+                return;
+            }
+            if doc.borrow().path.as_deref() == Some(path.as_path()) {
+                doc.borrow().session.focus();
+                return;
+            }
             if let Some(index) = tabs.borrow().iter().position(|tab| {
                 tab.doc.as_ref().and_then(|doc| doc.path.as_deref()) == Some(path.as_path())
             }) {
@@ -398,7 +460,7 @@ pub fn App() -> impl IntoElement {
             };
             store_active();
             let index = tabs.borrow().len();
-            tabs.borrow_mut().push(TabState { doc: Some(opened) });
+            tabs.borrow_mut().push(TabState::new(Some(opened)));
             refresh_tab_views();
             settings.borrow_mut().touch_recent(&path);
             settings.borrow().save();
@@ -412,7 +474,12 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let refresh = refresh.clone();
         let refresh_tab_views = refresh_tab_views.clone();
+        let ai_busy = ai_busy.clone();
         move |path: PathBuf| {
+            if ai_busy() {
+                message.set(Some("先完成或取消当前 AI 请求".into()));
+                return;
+            }
             let result = doc.borrow_mut().open_path(&path);
             match result {
                 Ok(()) => {
@@ -435,7 +502,12 @@ pub fn App() -> impl IntoElement {
     let reload_doc: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let reload_now = reload_now.clone();
+        let ai_busy = ai_busy.clone();
         move || {
+            if ai_busy() {
+                message.set(Some("先完成或取消当前 AI 请求".into()));
+                return;
+            }
             let Some(path) = doc.borrow().path.clone() else {
                 message.set(Some("当前没有可重新载入的文件".into()));
                 return;
@@ -748,12 +820,15 @@ pub fn App() -> impl IntoElement {
         let store_active = store_active.clone();
         let load_tab = load_tab.clone();
         let refresh_tab_views = refresh_tab_views.clone();
+        let ai_busy = ai_busy.clone();
         move || {
+            if ai_busy() {
+                message.set(Some("先完成或取消当前 AI 请求".into()));
+                return;
+            }
             store_active();
             let index = tabs.borrow().len();
-            tabs.borrow_mut().push(TabState {
-                doc: Some(Document::new()),
-            });
+            tabs.borrow_mut().push(TabState::new(Some(Document::new())));
             refresh_tab_views();
             load_tab(index);
         }
@@ -960,7 +1035,12 @@ pub fn App() -> impl IntoElement {
     let toggle_source: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
+        let ai_busy = ai_busy.clone();
         move || {
+            if ai_busy() {
+                message.set(Some("先完成或取消当前 AI 请求".into()));
+                return;
+            }
             find_open.set(false);
             if source_mode.get() {
                 let result = doc.borrow_mut().end_source();
@@ -1051,7 +1131,12 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let settings = settings.clone();
         let apply_preview = apply_preview.clone();
+        let ai_busy = ai_busy.clone();
         move |action: Action| {
+            if ai_busy() {
+                message.set(Some("先处理当前 AI 结果".into()));
+                return;
+            }
             let sel = selection.get();
             let text = if action == Action::Continue {
                 let pos = if sel.empty { sel.from } else { sel.to };
@@ -1158,8 +1243,13 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let refresh = refresh.clone();
         move |pos, original| {
-            let outcome = doc.borrow_mut().replace_plain(pos, pos + 1, &original);
-            match outcome {
+            // 先撤销插入复核块的事务，保留原选中内容的格式；撤销不可用时退回纯文本。
+            let reverted = if doc.borrow_mut().undo() {
+                Ok(())
+            } else {
+                doc.borrow_mut().replace_plain(pos, pos + 1, &original)
+            };
+            match reverted {
                 Ok(()) => {
                     ai_review.set(false);
                     ai_state.set(AiState::Idle);
@@ -1288,7 +1378,12 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let tabs = tabs.clone();
         let window = current_window();
+        let ai_busy = ai_busy.clone();
         window.on_close_press(move |_| {
+            if ai_busy() {
+                message.set(Some("先完成或取消当前 AI 请求".into()));
+                return;
+            }
             if source_mode.get_untracked()
                 && let Err(error) = doc.borrow_mut().end_source()
             {
@@ -2378,6 +2473,7 @@ pub fn App() -> impl IntoElement {
                                                         .w_full()
                                                         .test_id("editor")
                                                         .auto_focus(true)
+                                                        .editable(!ai_review.get())
                                                         .focus_mode(Some("deepest".into()))
                                                         .classes(editor_classes(focus, size))
                                                         .placeholder(

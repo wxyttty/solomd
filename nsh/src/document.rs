@@ -482,6 +482,18 @@ impl Document {
         Ok(())
     }
 
+    /// 撤销最近一次可撤销事务；AI 复核拒绝时用它恢复原始富文本格式。
+    pub fn undo(&mut self) -> bool {
+        let command = nsh_base::rich_editor::commands::command(
+            nsh_base::rich_editor::extensions::history::undo,
+        );
+        let applied = self.session.run(&command);
+        if applied {
+            self.dirty = true;
+        }
+        applied
+    }
+
     /// 把 `text` 当作 Markdown，替换 `from..to`；空范围即插入。
     pub fn replace_selection(&mut self, from: usize, to: usize, text: &str) -> Result<(), String> {
         let fragment = MarkdownFormat::default()
