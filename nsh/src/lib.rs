@@ -3220,7 +3220,7 @@ fn activate_app() {
         #[cfg(target_os = "macos")]
         {
             use objc2::MainThreadMarker;
-            use objc2_app_kit::NSApplication;
+            use objc2_app_kit::{NSApplication, NSWindowCollectionBehavior};
 
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
@@ -3229,10 +3229,14 @@ fn activate_app() {
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
             let windows = app.windows();
-            if let Some(window) = windows
-                .iter()
-                .find(|window| window.title().to_string() == "SoloMD")
-            {
+            if let Some(window) = windows.iter().max_by(|a, b| {
+                let area = |window: &objc2_app_kit::NSWindow| {
+                    window.frame().size.width * window.frame().size.height
+                };
+                area(a).total_cmp(&area(b))
+            }) {
+                window.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces);
+                window.center();
                 window.deminiaturize(None);
                 window.makeKeyAndOrderFront(None);
                 window.orderFrontRegardless();
