@@ -20,7 +20,7 @@
 | 本机密钥 | AI API key 存在 `settings.json` 的 `ai.api_key`，文件权限 0600；不用系统钥匙串 |
 | 设置 | `~/Library/Application Support/solomd/settings.json`；最近文件、阅读宽度、外观、AI 连接信息 |
 | 专注模式 | 只让当前块保持不透明，其余块降低透明度的排版模式 |
-| NSH | Longbridge 的 Native Shell，Rust 原生 UI 框架；本产品固定 0.7.2 |
+| NSH | Longbridge 的 Native Shell，Rust 原生 UI 框架；本产品固定 0.8.0 |
 | RichEditor | NSH 的 ProseMirror/Tiptap 风格富文本编辑器；文档、选区、事务、插件都在 Rust 中 |
 | EditorSession | RichEditor 的共享会话句柄；视图和业务代码通过它读写同一个文档 |
 | ExtensionManager | 把 starter kit 与 table kit 解析成 schema、插件和命令表的对象 |

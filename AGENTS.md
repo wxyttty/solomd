@@ -42,7 +42,7 @@
 
 ## 技术底座
 
-- NSH 固定 0.7.2 stable（`nsh-core` / `nsh-base` / `nsh-platform-macos`）；不得切 nightly 或 git main。
+- NSH 固定 0.8.0 stable（`nsh-core` / `nsh-base` / `nsh-platform-macos`）；不得切 nightly 或 git main。
 - 升级 NSH 时，必须同时改 `nsh/Cargo.toml` 的三处版本并跑通 smoke。
 - 纯 Rust，无 TSX/JS 运行时；不得引入 QuickJS、webview 编辑器或 Tauri。
 - RichEditor 是编辑器内核；新增编辑能力优先用 schema/extension/command/node view，不得另写第二套富文本编辑器。

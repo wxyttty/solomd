@@ -14,9 +14,9 @@ name = "solomd"
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.7.2"
-nsh-base = { version = "0.7.2", default-features = false, features = ["rich-editor", "editor", "highlight", "math"] }
-nsh-platform-macos = { version = "0.7.2", default-features = false, features = ["rich-editor", "editor", "highlight", "shader", "svg"] }
+nsh-core = "0.8.0"
+nsh-base = { version = "0.8.0", default-features = false, features = ["rich-editor", "editor", "highlight", "math"] }
+nsh-platform-macos = { version = "0.8.0", default-features = false, features = ["rich-editor", "editor", "highlight", "shader", "svg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
@@ -44,5 +44,5 @@ objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSWindow"] }
 
 [dev-dependencies]
-nsh-engine = "0.7.2"
-nsh-testing = "0.7.2"
+nsh-engine = "0.8.0"
+nsh-testing = "0.8.0"

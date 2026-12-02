@@ -1,9 +1,9 @@
 {
   "name": "SoloMD",
   "id": "app.solomd.editor",
-  "version": "0.1.13",
-  "build": 14,
-  "nsh": ">=0.7.2, <0.8",
+  "version": "0.1.14",
+  "build": 15,
+  "nsh": ">=0.8.0, <0.9",
   "rust": ".",
   "root": "App",
   "appearance": "system",

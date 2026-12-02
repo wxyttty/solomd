@@ -30,7 +30,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 
 ## Build
 
-Rust 1.97 or newer. NSH is pinned to **0.7.2 stable**; nightly is not used.
+Rust 1.97 or newer. NSH is pinned to **0.8.0 stable**; nightly is not used.
 
 ```sh
 cd nsh
@@ -46,7 +46,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` is a Rust app on NSH 0.7.2. `cargo run` starts the macOS backend during development. The `nsh` 0.7.2 CLI is installed; `nsh check` and `nsh build` are verified. PDF/Word/ePub/LaTeX export needs `pandoc`, and PDF also needs `typst` (`brew install pandoc typst`); without them only the export action fails, editing is unaffected.
+`nsh/` is a Rust app on NSH 0.8.0. `cargo run` starts the macOS backend during development. The `nsh` 0.8.0 CLI is installed; `nsh check` and `nsh build` are verified. PDF/Word/ePub/LaTeX export needs `pandoc`, and PDF also needs `typst` (`brew install pandoc typst`); without them only the export action fails, editing is unaffected.
 
 ```sh
 nsh package --target macos

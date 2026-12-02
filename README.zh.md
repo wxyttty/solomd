@@ -30,7 +30,7 @@
 
 ## 构建
 
-需要 Rust 1.97 或更新版本。NSH 固定 **0.7.2 stable**，不追 nightly。
+需要 Rust 1.97 或更新版本。NSH 固定 **0.8.0 stable**，不追 nightly。
 
 ```sh
 cd nsh
@@ -46,7 +46,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` 是 NSH 0.7.2 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；已安装 `nsh` 0.7.2 CLI，`nsh check` 与 `nsh build` 已验证。PDF/Word/ePub/LaTeX 导出需要 `pandoc`，PDF 还需要 `typst`（`brew install pandoc typst`）；未安装时只会报错，不影响编辑。
+`nsh/` 是 NSH 0.8.0 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；已安装 `nsh` 0.8.0 CLI，`nsh check` 与 `nsh build` 已验证。PDF/Word/ePub/LaTeX 导出需要 `pandoc`，PDF 还需要 `typst`（`brew install pandoc typst`）；未安装时只会报错，不影响编辑。
 
 ```sh
 nsh package --target macos
