@@ -12,13 +12,16 @@ fn opening_a_file_hides_the_start_sidebar_and_it_toggles() {
     let mut app = Headless::start(EngineConfig::new(Root::of::<solomd::App>())).unwrap();
     let name = path.file_name().unwrap().to_string_lossy().to_string();
     app.wait_for(&name).unwrap();
-    assert!(!app.screen().texts().contains(&"大纲"));
+    assert!(!app.screen().texts().contains(&"最近文件"));
 
     app.press("最近").unwrap();
+    app.wait_for("最近文件").unwrap();
+    app.press("大纲").unwrap();
     app.wait_for("大纲").unwrap();
-    app.press("最近").unwrap();
+    assert!(!app.screen().texts().contains(&"最近文件"));
+    app.press("‹").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(200));
-    assert!(!app.screen().texts().contains(&"大纲"));
+    assert!(!app.screen().texts().contains(&"最近文件"));
 
     let _ = fs::remove_file(path);
 }

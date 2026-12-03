@@ -4,7 +4,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 
 ## What works
 
-- **Single-file launch**: `solomd note.md` opens the file directly. Open, Save As, and recent files are available in the app. The start page shows recents and the outline; opening a named document collapses the sidebar, and the “Recents” button in the title bar toggles it at any time.
+- **Single-file launch**: `solomd note.md` opens the file directly. Open, Save As, and recent files are available in the app. The start page shows recent files; opening a named document collapses the sidebar, and the “Outline” and “Recents” buttons in the title bar open their own panels.
 - **WYSIWYG editing**: headings, paragraphs, emphasis, strike, inline code, links, quotes, ordered/unordered/task lists, code blocks, tables, images, and horizontal rules. A format toolbar exposes headings, bold, italic, strike, inline code, lists, quotes, code blocks, tables, images and rules.
 - **Source mode**: `⌘/` switches between the rich document and raw Markdown. Front matter and line endings survive the round trip.
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
@@ -16,7 +16,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Insert and tables**: the Insert menu adds images, a 3×3 table, or a TOC; clicking a table’s row or column handle opens the built-in menu to add/delete, merge/split cells, toggle the header row, or delete the table.
 - **Footnotes**: `[^id]` and `[^id]: text` become a reference and a definition at the end; pressing the reference jumps to it, and saving restores Markdown.
 - **Code and images**: a code block shows its language and a copy button; pressing an image opens an in-app lightbox closed with Esc or “Close”.
-- **Find and jump**: `⌘F` find and replace (case toggle, previous/next, replace all); `⌘P` filters recent files; `⌘⇧1` opens the outline and recents.
+- **Find and jump**: `⌘F` find and replace (case toggle, previous/next, replace all); `⌘P` filters recent files; `⌘⇧1` opens the outline and `⌘⇧2` opens recent files.
 - **File safety**: checks disk mtime every 2 seconds. A clean document reloads when another tool changes it; unsaved edits get a notice and pause autosave. Saving checks the disk version first and refuses to overwrite a conflicting file; File → Reload discards local edits after confirmation.
 - **CJK detail**: Edit → Fix CJK emphasis rewrites `**（重点）**`, which CommonMark refuses, to `（**重点**）`.
 - **Status bar**: cursor line/column, words, characters, lines, and reading time.
@@ -58,7 +58,7 @@ nsh package --target macos
 2. Type. `⌘S` saves, `⌘O` opens, `⌘N` creates a document.
 3. Select text and press the floating “AI writing” button.
 4. Before the first AI request, open AI settings from the AI panel’s “Settings” button or the AI menu, and fill in provider, base URL, model, and API key.
-5. `⌘⇧1` opens recent files and the outline; `⌘/` switches source mode.
+5. `⌘⇧1` opens the outline and `⌘⇧2` opens recent files; `⌘/` switches source mode.
 6. `⌘F` finds and replaces; `⌘P` opens recent files; `⌘T` opens a tab and `⌘W` closes it; the File menu exports HTML/PDF/Word/ePub/LaTeX.
 7. The View menu or the toolbar buttons switch focus mode and typewriter mode; the shortcuts are `⌘⇧F` and `⌘⇧T`.
 

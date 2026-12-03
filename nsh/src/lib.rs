@@ -63,6 +63,12 @@ enum AiState {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarKind {
+    Outline,
+    Recent,
+}
+
 struct TabState {
     /// 非活动标签持有自己的 Document；活动标签的 Document 在 App 的 `doc` 里。
     doc: Option<Document>,
@@ -176,6 +182,7 @@ pub fn App() -> impl IntoElement {
     let recent = signal(settings.borrow().recent.clone());
     // 启动页显示最近/大纲；打开有路径的文档后自动收起，仍可用「最近」按钮展开。
     let sidebar = signal(start_page);
+    let sidebar_kind = signal(SidebarKind::Recent);
     let focus_mode = signal(settings.borrow().focus_mode);
     let typewriter = signal(settings.borrow().typewriter);
     let editor_scroll = element_ref();
@@ -360,7 +367,13 @@ pub fn App() -> impl IntoElement {
             }
             active_tab.set(index);
             tab_generation.update(|generation| *generation += 1);
-            sidebar.set(doc.borrow().path.is_none());
+            if doc.borrow().path.is_none() {
+                sidebar.set(true);
+                sidebar_kind.set(SidebarKind::Recent);
+                sidebar_kind.set(SidebarKind::Recent);
+            } else {
+                sidebar.set(false);
+            }
             source_mode.set(target_source);
             if target_source {
                 source_text.set(doc.borrow().current_markdown().unwrap_or_default().into());
@@ -445,7 +458,12 @@ pub fn App() -> impl IntoElement {
                 active_tab.set(next);
                 next_scroll = scroll;
                 next_source = source;
-                sidebar.set(doc.borrow().path.is_none());
+                if doc.borrow().path.is_none() {
+                    sidebar.set(true);
+                    sidebar_kind.set(SidebarKind::Recent);
+                } else {
+                    sidebar.set(false);
+                }
             }
             tab_generation.update(|generation| *generation += 1);
             source_mode.set(next_source);
@@ -1087,11 +1105,12 @@ pub fn App() -> impl IntoElement {
         }
     });
 
-    let toggle_sidebar: Rc<dyn Fn()> = Rc::new({
+    let toggle_sidebar: Rc<dyn Fn(SidebarKind)> = Rc::new({
         let settings = settings.clone();
-        move || {
-            let next = !sidebar.get();
+        move |kind| {
+            let next = !(sidebar.get() && sidebar_kind.get() == kind);
             sidebar.set(next);
+            sidebar_kind.set(kind);
             settings.borrow_mut().show_sidebar = next;
             settings.borrow().save();
         }
@@ -1914,9 +1933,16 @@ pub fn App() -> impl IntoElement {
             MenuItem::submenu(
                 "查看",
                 vec![
-                    MenuItem::new("大纲与最近")
-                        .shortcut("mod+shift+1")
-                        .on_select(move || toggle_sidebar()),
+                    MenuItem::new("大纲").shortcut("mod+shift+1").on_select({
+                        let toggle_sidebar = toggle_sidebar.clone();
+                        move || toggle_sidebar(SidebarKind::Outline)
+                    }),
+                    MenuItem::new("最近文件")
+                        .shortcut("mod+shift+2")
+                        .on_select({
+                            let toggle_sidebar = toggle_sidebar.clone();
+                            move || toggle_sidebar(SidebarKind::Recent)
+                        }),
                     MenuItem::new("快速打开")
                         .shortcut("mod+p")
                         .on_select(move || open_quick()),
@@ -2074,7 +2100,11 @@ pub fn App() -> impl IntoElement {
     });
     on_key("mod+shift+1", {
         let toggle_sidebar = toggle_sidebar.clone();
-        move |_| toggle_sidebar()
+        move |_| toggle_sidebar(SidebarKind::Outline)
+    });
+    on_key("mod+shift+2", {
+        let toggle_sidebar = toggle_sidebar.clone();
+        move |_| toggle_sidebar(SidebarKind::Recent)
     });
     on_key("mod+/", {
         let toggle_source = toggle_source.clone();
@@ -2375,9 +2405,13 @@ pub fn App() -> impl IntoElement {
                     .font_weight(FontWeight::MEDIUM)
                     .flex_1(),
                 )
+                .child(bar_button("大纲", {
+                    let toggle_sidebar = toggle_sidebar.clone();
+                    move || toggle_sidebar(SidebarKind::Outline)
+                }))
                 .child(bar_button("最近", {
                     let toggle_sidebar = toggle_sidebar.clone();
-                    move || toggle_sidebar()
+                    move || toggle_sidebar(SidebarKind::Recent)
                 }))
                 .child(bar_button("打开", {
                     let open_dialog = open_dialog.clone();
@@ -2530,10 +2564,11 @@ pub fn App() -> impl IntoElement {
                 .child(dynamic({
                     let open_doc = open_doc.clone();
                     let doc = doc.clone();
-                    let close_sidebar = toggle_sidebar.clone();
+                    let close_sidebar: Rc<dyn Fn()> = Rc::new(move || sidebar.set(false));
                     move || {
                         if sidebar.get() {
                             sidebar_view(
+                                sidebar_kind.get(),
                                 outline,
                                 recent,
                                 doc_path,
@@ -4064,6 +4099,7 @@ fn sidebar_empty(label: &'static str) -> View {
 }
 
 fn sidebar_view(
+    kind: SidebarKind,
     outline: Signal<Vec<OutlineItem>>,
     recent: Signal<Vec<String>>,
     doc_path: Signal<Option<PathBuf>>,
@@ -4155,6 +4191,14 @@ fn sidebar_view(
             .collect::<Vec<_>>()
     };
 
+    let title = match kind {
+        SidebarKind::Outline => "大纲",
+        SidebarKind::Recent => "最近文件",
+    };
+    let rows = match kind {
+        SidebarKind::Outline => outline_rows(),
+        SidebarKind::Recent => recent_rows(),
+    };
     view()
         .w(px(248.0))
         .h_full()
@@ -4172,7 +4216,7 @@ fn sidebar_view(
                 .border_b(px(1.0))
                 .border_color(move || theme().border)
                 .child(
-                    text("工作区")
+                    text(title)
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().muted_foreground),
@@ -4188,31 +4232,9 @@ fn sidebar_view(
                     .p(px(12.0))
                     .flex_col()
                     .gap(px(16.0))
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(section_label("最近"))
-                            .child(recent_rows()),
-                    )
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(section_label("大纲"))
-                            .child(outline_rows()),
-                    ),
+                    .child(view().flex_col().gap(px(2.0)).children(rows)),
             ),
         )
-}
-
-fn section_label(label: &'static str) -> impl IntoElement {
-    text(label)
-        .text_size(px(10.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(move || theme().muted_foreground)
-        .px(px(8.0))
-        .py(px(3.0))
 }
 
 fn status_text(stats: Stats) -> String {
