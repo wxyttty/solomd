@@ -995,6 +995,19 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let format: Rc<dyn Fn(&'static str, serde_json::Value)> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move |name, args| match doc.borrow_mut().run_command_args(name, args) {
+            Ok(true) => {
+                refresh();
+                doc.borrow().session.focus();
+            }
+            Ok(false) => message.set(Some("当前光标位置不能执行这个格式".into())),
+            Err(error) => message.set(Some(error)),
+        }
+    });
+
     let table_row_before = table_command(doc.clone(), message, refresh.clone(), "addRowBefore");
     let table_row_after = table_command(doc.clone(), message, refresh.clone(), "addRowAfter");
     let table_delete_row = table_command(doc.clone(), message, refresh.clone(), "deleteRow");
@@ -2008,6 +2021,18 @@ pub fn App() -> impl IntoElement {
                                     let set_theme = set_theme.clone();
                                     move || set_theme("celadon".into())
                                 }),
+                            MenuItem::new("玫瑰松")
+                                .checked(theme_name.get() == "rose-pine")
+                                .on_select({
+                                    let set_theme = set_theme.clone();
+                                    move || set_theme("rose-pine".into())
+                                }),
+                            MenuItem::new("北欧")
+                                .checked(theme_name.get() == "nord")
+                                .on_select({
+                                    let set_theme = set_theme.clone();
+                                    move || set_theme("nord".into())
+                                }),
                             MenuItem::separator(),
                             MenuItem::new("导入配色…").on_select(move || import_theme()),
                         ],
@@ -2271,6 +2296,7 @@ pub fn App() -> impl IntoElement {
     });
 
     view()
+        .relative()
         .size_full()
         .relative()
         .flex_col()
@@ -2349,7 +2375,10 @@ pub fn App() -> impl IntoElement {
                     .font_weight(FontWeight::MEDIUM)
                     .flex_1(),
                 )
-                .child(bar_button("最近", move || toggle_sidebar()))
+                .child(bar_button("最近", {
+                    let toggle_sidebar = toggle_sidebar.clone();
+                    move || toggle_sidebar()
+                }))
                 .child(bar_button("打开", {
                     let open_dialog = open_dialog.clone();
                     move || open_dialog()
@@ -2476,6 +2505,23 @@ pub fn App() -> impl IntoElement {
                     .into_element()
             }
         }))
+        .child(dynamic({
+            let format = format.clone();
+            let insert_image = insert_image.clone();
+            let insert_table = insert_table.clone();
+            move || {
+                let has_document = doc_path.get().is_some() || stats.get().words > 0;
+                if focus_mode.get() || source_mode.get() || !has_document {
+                    return view().into_element();
+                }
+                format_rail(
+                    format.clone(),
+                    insert_image.clone(),
+                    insert_table.clone(),
+                )
+                .into_element()
+            }
+        }))
         .child(
             view()
                 .flex_1()
@@ -2484,6 +2530,7 @@ pub fn App() -> impl IntoElement {
                 .child(dynamic({
                     let open_doc = open_doc.clone();
                     let doc = doc.clone();
+                    let close_sidebar = toggle_sidebar.clone();
                     move || {
                         if sidebar.get() {
                             sidebar_view(
@@ -2492,6 +2539,7 @@ pub fn App() -> impl IntoElement {
                                 doc_path,
                                 open_doc.clone(),
                                 doc.clone(),
+                                close_sidebar.clone(),
                             )
                             .into_element()
                         } else {
@@ -2505,6 +2553,50 @@ pub fn App() -> impl IntoElement {
                         .h_full()
                         .flex_col()
                         .overflow_hidden()
+                        .child({
+                            let start_open = open_dialog.clone();
+                            dynamic({
+                            let open_dialog = start_open;
+                            move || {
+                                if doc_path.get().is_some()
+                                    || stats.get().words > 0
+                                    || source_mode.get()
+                                {
+                                    return view().into_element();
+                                }
+                                let open = open_dialog.clone();
+                                view()
+                                    .mx(px(20.0))
+                                    .mt(px(18.0))
+                                    .p(px(16.0))
+                                    .rounded(px(12.0))
+                                    .bg(move || theme().card)
+                                    .border(px(1.0))
+                                    .border_color(move || theme().border)
+                                    .test_id("start-page")
+                                    .child(
+                                        text("SoloMD")
+                                            .text_size(px(20.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(
+                                        text("打开一篇 Markdown，或直接在下方开始写。")
+                                            .mt(px(4.0))
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child(
+                                        view()
+                                            .mt(px(10.0))
+                                            .flex_row()
+                                            .gap(px(6.0))
+                                            .child(bar_button("打开 Markdown", move || open())),
+                                    )
+                                    .into_element()
+                            }
+                            })
+                        })
                         .child(dynamic({
                             let recompute = recompute_find.clone();
                             let goto = goto_find.clone();
@@ -3524,6 +3616,8 @@ fn apply_theme(name: &str) -> bool {
     let json = match name {
         "graphite" => include_str!("../themes/graphite.json"),
         "celadon" => include_str!("../themes/celadon.json"),
+        "rose-pine" => include_str!("../themes/rose-pine.json"),
+        "nord" => include_str!("../themes/nord.json"),
         _ => include_str!("../theme.json"),
     };
     match nsh_base::tokens_of(Some(json)) {
@@ -3789,6 +3883,129 @@ fn field_row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
         .child(view().flex_1().child(field))
 }
 
+fn format_rail(
+    format: Rc<dyn Fn(&'static str, serde_json::Value)>,
+    insert_image: Rc<dyn Fn()>,
+    insert_table: Rc<dyn Fn()>,
+) -> View {
+    let run = |name: &'static str, args: serde_json::Value| {
+        let format = format.clone();
+        move || format(name, args.clone())
+    };
+    let mark = |name: &'static str| {
+        let format = format.clone();
+        let args = serde_json::json!({ "name": name });
+        move || format("toggleMark", args.clone())
+    };
+    let heading = |level: u8| {
+        let format = format.clone();
+        move || format("toggleHeading", serde_json::json!({ "level": level }))
+    };
+    let separator = || {
+        view()
+            .mx(px(4.0))
+            .w(px(1.0))
+            .h(px(16.0))
+            .bg(move || theme().border)
+    };
+    view()
+        .h(px(34.0))
+        .w_full()
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .bg(move || theme().card)
+        .border_b(px(1.0))
+        .border_color(move || theme().border)
+        .test_id("format-rail")
+        .child(
+            text("Aa")
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().muted_foreground)
+                .pr(px(4.0)),
+        )
+        .child(rail_button("H1", heading(1), "format-h1"))
+        .child(rail_button("H2", heading(2), "format-h2"))
+        .child(rail_button(
+            "¶",
+            run("setParagraph", serde_json::json!({})),
+            "format-body",
+        ))
+        .child(separator())
+        .child(rail_button("B", mark("bold"), "format-bold"))
+        .child(rail_button("I", mark("italic"), "format-italic"))
+        .child(rail_button("S", mark("strike"), "format-strike"))
+        .child(rail_button("`", mark("code"), "format-code"))
+        .child(separator())
+        .child(rail_button(
+            "•",
+            run("toggleBulletList", serde_json::json!({})),
+            "format-bullet",
+        ))
+        .child(rail_button(
+            "1.",
+            run("toggleOrderedList", serde_json::json!({})),
+            "format-ordered",
+        ))
+        .child(rail_button(
+            "☑",
+            run("toggleTaskList", serde_json::json!({})),
+            "format-task",
+        ))
+        .child(rail_button(
+            "❝",
+            run("toggleBlockquote", serde_json::json!({})),
+            "format-quote",
+        ))
+        .child(separator())
+        .child(rail_button(
+            "</>",
+            run("toggleCodeBlock", serde_json::json!({})),
+            "format-codeblock",
+        ))
+        .child(rail_button(
+            "—",
+            run("setHorizontalRule", serde_json::json!({})),
+            "format-rule",
+        ))
+        .child(rail_button(
+            "▦",
+            {
+                let insert_table = insert_table.clone();
+                move || insert_table()
+            },
+            "format-table",
+        ))
+        .child(rail_button(
+            "▧",
+            {
+                let insert_image = insert_image.clone();
+                move || insert_image()
+            },
+            "format-image",
+        ))
+}
+
+fn rail_button(label: &'static str, on_press: impl Fn() + 'static, test_id: &'static str) -> View {
+    view()
+        .w(px(28.0))
+        .h(px(25.0))
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .test_id(test_id)
+        .hover(|s| s.bg(move || theme().accent))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+}
+
 fn toggle_button(
     label: impl Into<SharedString>,
     active: Signal<bool>,
@@ -3852,6 +4069,7 @@ fn sidebar_view(
     doc_path: Signal<Option<PathBuf>>,
     open_doc: Rc<dyn Fn(PathBuf)>,
     document: Rc<RefCell<Document>>,
+    close: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let doc = doc_path;
     let outline_rows = move || {
@@ -3869,7 +4087,7 @@ fn sidebar_view(
                 view()
                     .pl(indent)
                     .py(px(3.0))
-                    .rounded(px(4.0))
+                    .rounded(px(6.0))
                     .hover(|s| s.bg(move || theme().accent))
                     .on_press(move || document.borrow().goto(pos))
                     .child(
@@ -3904,8 +4122,14 @@ fn sidebar_view(
                 view()
                     .py(px(5.0))
                     .px(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(move || if active { theme().accent } else { theme().card })
+                    .rounded(px(6.0))
+                    .bg(move || {
+                        if active {
+                            theme().accent
+                        } else {
+                            theme().background
+                        }
+                    })
                     .hover(|s| s.bg(move || theme().accent))
                     .on_press({
                         let path = path.clone();
@@ -3923,6 +4147,7 @@ fn sidebar_view(
                                 text(parent)
                                     .text_size(px(10.0))
                                     .text_color(move || theme().muted_foreground)
+                                    .whitespace_nowrap()
                                     .text_overflow(nsh_core::EllipsizeMode::Middle),
                             ),
                     )
@@ -3931,18 +4156,38 @@ fn sidebar_view(
     };
 
     view()
-        .w(px(236.0))
+        .w(px(248.0))
         .h_full()
         .flex_col()
         .border_r(px(1.0))
         .border_color(move || theme().border)
-        .bg(move || theme().card)
+        .bg(move || theme().background)
+        .child(
+            view()
+                .h(px(34.0))
+                .px(px(12.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .border_b(px(1.0))
+                .border_color(move || theme().border)
+                .child(
+                    text("工作区")
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(bar_button("‹", {
+                    let close = close.clone();
+                    move || close()
+                })),
+        )
         .child(
             scroll().flex_1().child(
                 view()
-                    .p(px(10.0))
+                    .p(px(12.0))
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(16.0))
                     .child(
                         view()
                             .flex_col()

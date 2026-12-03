@@ -5,14 +5,14 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 ## What works
 
 - **Single-file launch**: `solomd note.md` opens the file directly. Open, Save As, and recent files are available in the app. The start page shows recents and the outline; opening a named document collapses the sidebar, and the “Recents” button in the title bar toggles it at any time.
-- **WYSIWYG editing**: headings, paragraphs, emphasis, strike, inline code, links, quotes, ordered/unordered/task lists, code blocks, tables, images, and horizontal rules.
+- **WYSIWYG editing**: headings, paragraphs, emphasis, strike, inline code, links, quotes, ordered/unordered/task lists, code blocks, tables, images, and horizontal rules. A format toolbar exposes headings, bold, italic, strike, inline code, lists, quotes, code blocks, tables, images and rules.
 - **Source mode**: `⌘/` switches between the rich document and raw Markdown. Front matter and line endings survive the round trip.
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
 - **Code, diagrams, and math**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view; `[toc]` becomes a clickable outline; `$...$` and `$$...$$` render through RaTeX. Source mode edits fences and TeX source.
 - **Typography**: centered reading column, selectable font size and line height, light/dark/system appearance, focus mode that dims every block except the one being edited (`⌘⇧F` or the “Focus” toolbar button), typewriter mode that keeps the caret line around 42% from the top (`⌘⇧T` or the “Typewriter” button), and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
 - **Export and print**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact; Print Preview makes a PDF and hands it to the system viewer.
 - **Tabs**: several documents share one window; opening a file, `⌘T`, or the tab bar `+` adds a tab. Closing a tab saves documents that have a path. Each tab keeps its own undo history, scroll position and source mode; reopening the active file does not add a duplicate tab. Named tabs and the active tab are restored on the next launch; launching with a file argument opens only that file.
-- **Themes**: Warm Paper, Graphite, and Celadon are built in; the View menu can import an NSH theme JSON.
+- **Themes**: Warm Paper, Graphite, Celadon, Rosé Pine and Nord are built in; the View menu can import an NSH theme JSON.
 - **Insert and tables**: the Insert menu adds images, a 3×3 table, or a TOC; clicking a table’s row or column handle opens the built-in menu to add/delete, merge/split cells, toggle the header row, or delete the table.
 - **Footnotes**: `[^id]` and `[^id]: text` become a reference and a definition at the end; pressing the reference jumps to it, and saving restores Markdown.
 - **Code and images**: a code block shows its language and a copy button; pressing an image opens an in-app lightbox closed with Esc or “Close”.

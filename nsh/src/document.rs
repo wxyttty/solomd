@@ -411,9 +411,18 @@ impl Document {
 
     /// 运行命令注册表里的命令（表格编辑等）；返回是否生效。
     pub fn run_command(&mut self, name: &str) -> Result<bool, String> {
+        self.run_command_args(name, serde_json::json!({}))
+    }
+
+    /// 运行带参数的富文本命令（标题级别、mark 名称等）。
+    pub fn run_command_args(
+        &mut self,
+        name: &str,
+        args: serde_json::Value,
+    ) -> Result<bool, String> {
         let command = self
             .commands
-            .make(name, &serde_json::json!({}), &self.schema)
+            .make(name, &args, &self.schema)
             .map_err(|error| format!("命令 {name} 不可用：{error}"))?;
         let applied = self.session.run(&command);
         if applied {
