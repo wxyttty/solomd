@@ -71,6 +71,9 @@
 - 不得在持有 `RefCell` borrow 时调用会再读 `Document` 的 `refresh`；先让 `Document` 方法返回结果，再刷新 UI。
 - RichEditor 的 classes 必须从 `theme()` 读色，不得硬编码颜色。
 - 标题栏、状态栏、AI 浮层必须使用主题 token；不得写死浅色背景。
+- 动作按钮（工具栏、格式栏、浮层里的操作）必须用 NSH 的 `button()` 组件并带中文无障碍名，不得用裸 `view().on_press()` 冒充；列表行与标签页本体用 `view().on_press()` 时可以，但必须声明 `role` 与选中状态。
+- 图标按钮必须有悬停提示：顶栏用 `.tooltip(...)`；格式栏把 `overlay().hint(...).placement(Bottom)` 挂成按钮子节点，避免提示盖住上方标签栏。
+- UI 测试按无障碍名或 test id 定位控件，不得依赖按钮里的文字。
 - 新增交互必须同时有键盘可达路径（菜单或快捷键）。
 
 ## 验证

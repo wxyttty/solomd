@@ -19,7 +19,7 @@ fn opening_a_file_hides_the_start_sidebar_and_it_toggles() {
     app.press("大纲").unwrap();
     app.wait_for("大纲").unwrap();
     assert!(!app.screen().texts().contains(&"最近文件"));
-    app.press("‹").unwrap();
+    app.press("关闭侧栏").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(!app.screen().texts().contains(&"最近文件"));
 

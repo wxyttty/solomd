@@ -4,6 +4,7 @@ use nsh_base::rich_editor::{
     model::Node,
     view::{NodeView, NodeViewCx},
 };
+use nsh_base::button;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
@@ -15,8 +16,8 @@ impl NodeView for CodeBlockView {
         let content = cx.take_content().unwrap_or_else(|| view().into_element());
         view()
             .w_full()
-            .my(px(6.0))
-            .rounded(px(8.0))
+            .my(px(10.0))
+            .rounded(px(10.0))
             .overflow_hidden()
             .border(px(1.0))
             .border_color(move || theme().border)
@@ -24,7 +25,7 @@ impl NodeView for CodeBlockView {
             .child(
                 view()
                     .h(px(28.0))
-                    .px(px(10.0))
+                    .px(px(12.0))
                     .flex_row()
                     .items_center()
                     .justify_between()
@@ -37,7 +38,7 @@ impl NodeView for CodeBlockView {
                     )
                     .child(copy_button(node)),
             )
-            .child(view().p(px(12.0)).child(content))
+            .child(view().px(px(14.0)).py(px(10.0)).child(content))
             .into_element()
     }
 
@@ -63,13 +64,14 @@ fn language(node: &Node) -> String {
         .to_string()
 }
 
-fn copy_button(node: ReadSignal<Node>) -> View {
-    view()
+fn copy_button(node: ReadSignal<Node>) -> impl IntoElement {
+    button()
         .test_id("code-copy")
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(4.0))
         .hover(|style| style.bg(move || theme().accent))
+        .focus_visible(|style| style.bg(move || theme().accent))
         .on_press(move || {
             let code = node.get_untracked().text_content();
             spawn(async move {

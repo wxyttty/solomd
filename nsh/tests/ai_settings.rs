@@ -15,7 +15,7 @@ fn ai_key_is_saved_to_the_local_settings_file() {
     app.press("设置").unwrap();
     app.wait_for("API Key").unwrap();
     app.type_text("ai-key", "sk-local-test").unwrap();
-    app.press("保存 >> nth=1").unwrap();
+    app.press("ai-settings-save").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(200));
 
     assert_eq!(Settings::load().ai.api_key, "sk-local-test");

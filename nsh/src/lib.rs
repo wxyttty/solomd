@@ -11,6 +11,7 @@ mod export;
 mod find;
 mod footnote;
 mod highlight;
+mod icons;
 mod image_view;
 mod math_nodes;
 mod math_render;
@@ -28,6 +29,7 @@ use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 use ai::{Action, AiEvent, AiRequest};
+use icons::{Icon, icon};
 use document::{Document, OutlineItem, Stats};
 use nsh_base::button;
 use nsh_base::editor::{EditorClasses, editor};
@@ -43,7 +45,7 @@ use nsh_core::element::desktop::{
     MenuItem, current_window, popup_menu_at, set_application_menu, title_bar,
 };
 use nsh_core::element::set_color_scheme;
-use nsh_core::element::{next_open_files, on_key};
+use nsh_core::element::{Interactive, next_open_files, on_key};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
@@ -202,6 +204,19 @@ pub fn App() -> impl IntoElement {
         empty: true,
         ..SelectionInfo::default()
     });
+    let current_heading = signal(None::<usize>);
+    let update_heading: Rc<dyn Fn()> = Rc::new({
+        let outline = outline;
+        let selection = selection;
+        let current_heading = current_heading;
+        move || {
+            let caret = selection.get_untracked().from;
+            let items = outline.get_untracked();
+            let found = items.iter().rposition(|item| item.pos <= caret);
+            // 光标停在第一个标题之前时算作第一节，否则刚打开文档时大纲全灭。
+            current_heading.set(found.or_else(|| (!items.is_empty()).then_some(0)));
+        }
+    });
     let find_open = signal(false);
     let find_query = signal(String::new());
     let find_replace = signal(String::new());
@@ -268,12 +283,14 @@ pub fn App() -> impl IntoElement {
 
     let refresh: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
+        let update_heading = update_heading.clone();
         move || {
             let doc = doc.borrow();
             doc_path.set(doc.path.clone());
             dirty.set(doc.dirty);
             outline.set(doc.outline());
             stats.set(doc.word_stats());
+            update_heading();
         }
     });
 
@@ -527,6 +544,7 @@ pub fn App() -> impl IntoElement {
     let open_doc: Rc<dyn Fn(PathBuf)> = Rc::new({
         let doc = doc.clone();
         let settings = settings.clone();
+        let refresh = refresh.clone();
         let tabs = tabs.clone();
         let store_active = store_active.clone();
         let load_tab = load_tab.clone();
@@ -538,12 +556,20 @@ pub fn App() -> impl IntoElement {
                 message.set(Some("先完成或取消当前 AI 请求".into()));
                 return;
             }
-            if doc.borrow().path.as_deref() == Some(path.as_path()) {
+            if doc
+                .borrow()
+                .path
+                .as_deref()
+                .is_some_and(|open| same_file(open, &path))
+            {
                 doc.borrow().session.focus();
                 return;
             }
             if let Some(index) = tabs.borrow().iter().position(|tab| {
-                tab.doc.as_ref().and_then(|doc| doc.path.as_deref()) == Some(path.as_path())
+                tab.doc
+                    .as_ref()
+                    .and_then(|doc| doc.path.as_deref())
+                    .is_some_and(|open| same_file(open, &path))
             }) {
                 switch_tab(index);
                 return;
@@ -556,6 +582,30 @@ pub fn App() -> impl IntoElement {
                 }
             };
             store_active();
+            // 启动时空的「未命名」标签直接换成打开的文件，不留一个空标签。
+            let reuse_empty = doc.borrow().path.is_none()
+                && !doc.borrow().dirty
+                && doc.borrow().word_stats().words == 0;
+            if reuse_empty {
+                *doc.borrow_mut() = opened;
+                tab_generation.update(|generation| *generation += 1);
+                scroll_offset.set(0.0);
+                find_open.set(false);
+                find_matches.set(Vec::new());
+                find_active.set(0);
+                cursor_line.set(1);
+                cursor_column.set(1);
+                external_conflict.set(false);
+                ai_review.set(false);
+                refresh();
+                refresh_tab_views();
+                settings.borrow_mut().touch_recent(&path);
+                settings.borrow().save();
+                recent.set(settings.borrow().recent.clone());
+                message.set(None);
+                doc.borrow().session.focus();
+                return;
+            }
             let index = tabs.borrow().len();
             tabs.borrow_mut().push(TabState::new(Some(opened)));
             refresh_tab_views();
@@ -2384,9 +2434,10 @@ pub fn App() -> impl IntoElement {
                 .h(px(44.0))
                 .flex_row()
                 .items_center()
+                .gap(px(2.0))
                 .window_drag(true)
                 .pl(move || title_bar().left + px(14.0))
-                .pr(px(12.0))
+                .pr(px(10.0))
                 .border_b(px(1.0))
                 .border_color(move || theme().border)
                 .child(
@@ -2403,50 +2454,82 @@ pub fn App() -> impl IntoElement {
                     })
                     .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().foreground)
+                    .text_overflow(nsh_core::EllipsizeMode::Middle)
                     .flex_1(),
                 )
-                .child(bar_button("大纲", {
-                    let toggle_sidebar = toggle_sidebar.clone();
-                    move || toggle_sidebar(SidebarKind::Outline)
-                }))
-                .child(bar_button("最近", {
-                    let toggle_sidebar = toggle_sidebar.clone();
-                    move || toggle_sidebar(SidebarKind::Recent)
-                }))
-                .child(bar_button("打开", {
+                .child(icon_toggle(
+                    Icon::PanelLeft,
+                    "大纲",
+                    "大纲 ⌘⇧1",
+                    move || sidebar.get() && sidebar_kind.get() == SidebarKind::Outline,
+                    {
+                        let toggle_sidebar = toggle_sidebar.clone();
+                        move || toggle_sidebar(SidebarKind::Outline)
+                    },
+                ))
+                .child(icon_toggle(
+                    Icon::Clock,
+                    "最近",
+                    "最近文件 ⌘⇧2",
+                    move || sidebar.get() && sidebar_kind.get() == SidebarKind::Recent,
+                    {
+                        let toggle_sidebar = toggle_sidebar.clone();
+                        move || toggle_sidebar(SidebarKind::Recent)
+                    },
+                ))
+                .child(bar_divider())
+                .child(icon_button(Icon::FolderOpen, "打开", "打开 ⌘O", {
                     let open_dialog = open_dialog.clone();
                     move || open_dialog()
                 }))
-                .child(bar_button("保存", {
+                .child(icon_button(Icon::Save, "保存", "保存 ⌘S", {
                     let save = save.clone();
                     move || save()
                 }))
-                .child(toggle_button("专注", focus_mode, {
-                    let toggle_focus = toggle_focus.clone();
-                    move || toggle_focus()
-                }))
-                .child(toggle_button("打字机", typewriter, {
-                    let toggle_typewriter = toggle_typewriter.clone();
-                    move || toggle_typewriter()
-                }))
-                .child(bar_button("查找", {
+                .child(bar_divider())
+                .child(icon_toggle(
+                    Icon::Focus,
+                    "专注",
+                    "专注模式",
+                    move || focus_mode.get(),
+                    {
+                        let toggle_focus = toggle_focus.clone();
+                        move || toggle_focus()
+                    },
+                ))
+                .child(icon_toggle(
+                    Icon::Typewriter,
+                    "打字机",
+                    "打字机模式 ⌘⇧T",
+                    move || typewriter.get(),
+                    {
+                        let toggle_typewriter = toggle_typewriter.clone();
+                        move || toggle_typewriter()
+                    },
+                ))
+                .child(bar_divider())
+                .child(icon_button(Icon::Search, "查找", "查找 ⌘F", {
                     let open_find = open_find.clone();
                     move || open_find()
                 }))
-                .child(bar_button("AI", {
+                .child(icon_button(Icon::Sparkles, "AI", "AI 写作 ⇧⌘A", {
                     let open_ai = open_ai.clone();
                     move || open_ai()
                 }))
                 .child(dynamic({
                     let toggle_source = toggle_source.clone();
                     move || {
-                        let label: SharedString = if source_mode.get() {
-                            "富文本".into()
+                        let (label, hint): (&'static str, &'static str) = if source_mode.get() {
+                            ("富文本", "切回富文本 ⌘/")
                         } else {
-                            "源码".into()
+                            ("源码", "源码模式 ⌘/")
                         };
                         let toggle = toggle_source.clone();
-                        bar_button(label, move || toggle()).into_element()
+                        icon_toggle(Icon::Code, label, hint, move || source_mode.get(), move || {
+                            toggle()
+                        })
+                        .into_element()
                     }
                 })),
         )
@@ -2467,24 +2550,38 @@ pub fn App() -> impl IntoElement {
                         let stored_dirty = tab.dirty;
                         let is_active = active == index;
                         view()
-                            .h(px(30.0))
-                            .px(px(10.0))
+                            .h(px(28.0))
+                            .pl(px(10.0))
+                            .pr(px(4.0))
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
-                            .rounded(px(5.0))
-                            .bg(move || {
+                            .gap(px(2.0))
+                            .rounded(px(7.0))
+                            .border(px(1.0))
+                            .border_color(move || {
                                 if is_active {
-                                    theme().accent
+                                    theme().border
                                 } else {
-                                    theme().card
+                                    theme().background.opacity(0.0)
                                 }
                             })
-                            .hover(|style| style.bg(move || theme().accent.opacity(0.5)))
+                            .bg(move || {
+                                if is_active {
+                                    theme().card
+                                } else {
+                                    theme().background.opacity(0.0)
+                                }
+                            })
+                            .hover(|style| style.bg(move || theme().card.opacity(0.6)))
                             .child(
                                 view()
                                     .flex_1()
                                     .test_id(if index == 0 { "tab-0" } else { "tab-other" })
+                                    .role(AccessibilityRole::Tab)
+                                    .accessibility_state(move || AccessibilityState {
+                                        selected: is_active,
+                                        ..AccessibilityState::default()
+                                    })
                                     .on_press(move || switch(index))
                                     .child(dynamic(move || {
                                         let is_dirty = if active_tab.get() == index {
@@ -2498,21 +2595,38 @@ pub fn App() -> impl IntoElement {
                                             label
                                         ))
                                         .text_size(px(12.0))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(move || {
+                                            if is_active {
+                                                theme().foreground
+                                            } else {
+                                                theme().muted_foreground
+                                            }
+                                        })
                                         .into_element()
                                     })),
                             )
                             .child(
-                                view()
-                                    .px(px(4.0))
-                                    .rounded(px(3.0))
+                                button()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(5.0))
+                                    .items_center()
+                                    .justify_center()
                                     .test_id(if index == 0 {
                                         "tab-close-0"
                                     } else {
                                         "tab-close-other"
                                     })
+                                    .accessibility_label("关闭标签页")
                                     .hover(|style| style.bg(move || theme().border))
+                                    .focus_visible(|style| style.bg(move || theme().border))
                                     .on_press(move || close(index))
-                                    .child(text("×").text_size(px(14.0))),
+                                    .child(icon(Icon::Close, 12.0)),
                             )
                             .into_element()
                     })
@@ -2532,7 +2646,7 @@ pub fn App() -> impl IntoElement {
                             .flex_1()
                             .child(view().h_full().flex_row().items_center().children(rows)),
                     )
-                    .child(bar_button("+", {
+                    .child(icon_button(Icon::Plus, "+", "新建标签页 ⌘T", {
                         let new_doc = new_doc.clone();
                         move || new_doc()
                     }))
@@ -2572,6 +2686,7 @@ pub fn App() -> impl IntoElement {
                                 outline,
                                 recent,
                                 doc_path,
+                                current_heading,
                                 open_doc.clone(),
                                 doc.clone(),
                                 close_sidebar.clone(),
@@ -2601,32 +2716,29 @@ pub fn App() -> impl IntoElement {
                                 }
                                 let open = open_dialog.clone();
                                 view()
-                                    .mx(px(20.0))
-                                    .mt(px(18.0))
-                                    .p(px(16.0))
-                                    .rounded(px(12.0))
-                                    .bg(move || theme().card)
-                                    .border(px(1.0))
-                                    .border_color(move || theme().border)
+                                    .w_full()
+                                    .items_center()
+                                    .pt(px(64.0))
+                                    .pb(px(4.0))
                                     .test_id("start-page")
                                     .child(
                                         text("SoloMD")
-                                            .text_size(px(20.0))
+                                            .text_size(px(28.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(move || theme().foreground),
                                     )
                                     .child(
-                                        text("打开一篇 Markdown，或直接在下方开始写。")
-                                            .mt(px(4.0))
-                                            .text_size(px(12.0))
+                                        text("直接在下方开始写，或打开一篇 Markdown")
+                                            .mt(px(8.0))
+                                            .text_size(px(13.0))
                                             .text_color(move || theme().muted_foreground),
                                     )
                                     .child(
                                         view()
-                                            .mt(px(10.0))
+                                            .mt(px(20.0))
                                             .flex_row()
-                                            .gap(px(6.0))
-                                            .child(bar_button("打开 Markdown", move || open())),
+                                            .gap(px(8.0))
+                                            .child(primary_button("打开 Markdown", move || open())),
                                     )
                                     .into_element()
                             }
@@ -2770,9 +2882,16 @@ pub fn App() -> impl IntoElement {
                                                         .editable(!ai_review.get())
                                                         .focus_mode(Some("deepest".into()))
                                                         .classes(editor_classes(focus, size, leading))
-                                                        .placeholder(
-                                                            "开始写作，或按 ⌘O 打开 Markdown 文件",
-                                                        )
+                                                        // 启动页已经是空状态提示，正文不再重复一遍。
+                                                        .placeholder(move || {
+                                                            if doc_path.get().is_none() {
+                                                                None
+                                                            } else {
+                                                                Some(SharedString::from(
+                                                                    "开始写作，或按 ⌘O 打开 Markdown 文件",
+                                                                ))
+                                                            }
+                                                        })
                                                         .on_change(
                                                             move |change: &RichEditorChange| {
                                                                 cb(change)
@@ -2861,6 +2980,7 @@ pub fn App() -> impl IntoElement {
                                                         })
                                                         .on_selection_change({
                                                             let scroll_for_selection = scroll_caret.clone();
+                                                            let update_heading = update_heading.clone();
                                                             move |sel: &RichEditorSelection| {
                                                                 let state = doc_for_selection
                                                                     .borrow()
@@ -2884,6 +3004,7 @@ pub fn App() -> impl IntoElement {
                                                                     empty: sel.empty,
                                                                     text,
                                                                 });
+                                                                update_heading();
                                                                 let scroll_for_selection = scroll_for_selection.clone();
                                                                 set_timeout(Duration::from_millis(16), move || {
                                                                     scroll_for_selection();
@@ -2939,22 +3060,28 @@ pub fn App() -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(14.0))
                 .border_t(px(1.0))
                 .border_color(move || theme().border)
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground)
-                .child(text(move || {
-                    message.get().unwrap_or_else(|| {
-                        doc_path.get().map(|p| display_path(&p)).unwrap_or_default()
+                .child(
+                    text(move || {
+                        message.get().unwrap_or_else(|| {
+                            doc_path.get().map(|p| display_path(&p)).unwrap_or_default()
+                        })
                     })
-                }))
+                    .text_size(px(11.0))
+                    .text_overflow(nsh_core::EllipsizeMode::Middle)
+                    .flex_1(),
+                )
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(12.0))
+                        .gap(px(10.0))
                         .child(text(move || {
-                            format!("第 {} 行，第 {} 列", cursor_line.get(), cursor_column.get())
+                            format!("{}:{}", cursor_line.get(), cursor_column.get())
                         }))
                         .child(dynamic(move || {
                             let selected = selection.get();
@@ -2966,12 +3093,32 @@ pub fn App() -> impl IntoElement {
                                 .chars()
                                 .filter(|c| !c.is_whitespace())
                                 .count();
-                            text(format!("已选 {chars} 字符"))
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground)
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(status_separator())
+                                .child(text(format!("已选 {chars} 字符")))
                                 .into_element()
                         }))
-                        .child(text(move || status_text(stats.get()))),
+                        .child(dynamic(move || {
+                            let counted = stats.get();
+                            if counted.words == 0 {
+                                return view().into_element();
+                            }
+                            let detail = counted.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(status_separator())
+                                .child(
+                                    text(status_text(counted)).tooltip(hint_bubble(move || {
+                                        format!("{} 字符 · {} 行", detail.chars, detail.lines)
+                                    })),
+                                )
+                                .into_element()
+                        })),
                 ),
         )
         .child(dynamic({
@@ -2996,19 +3143,33 @@ pub fn App() -> impl IntoElement {
                             None => "AI 写作".to_string(),
                         })
                         .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
                     )
-                    .child(bar_button("关闭", {
-                        let close = close.clone();
-                        move || close()
-                    }));
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(bar_button("设置", {
+                                let open_settings = open_settings.clone();
+                                move || open_settings()
+                            }))
+                            .child(icon_button(Icon::Close, "关闭", "关闭 AI 面板", {
+                                let close = close.clone();
+                                move || close()
+                            })),
+                    );
 
                 let chips = Action::ALL.into_iter().map(|action| {
                     let start = start.clone();
-                    view()
-                        .px(px(12.0))
-                        .py(px(5.0))
+                    button()
+                        .h(px(28.0))
+                        .px(px(13.0))
+                        .items_center()
                         .rounded(px(14.0))
+                        .accessibility_label(action.label())
+                        .selected(move || ai_action.get() == Some(action))
                         .bg(move || {
                             if ai_action.get() == Some(action) {
                                 theme().primary
@@ -3016,10 +3177,23 @@ pub fn App() -> impl IntoElement {
                                 theme().secondary
                             }
                         })
+                        .hover(|style| {
+                            style.bg(move || {
+                                if ai_action.get() == Some(action) {
+                                    theme().primary.opacity(0.9)
+                                } else {
+                                    theme().accent
+                                }
+                            })
+                        })
+                        .focus_visible(|style| {
+                            style.bg(move || theme().primary.opacity(0.9))
+                        })
                         .on_press(move || start(action))
                         .child(
                             text(action.label())
                                 .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || {
                                     if ai_action.get() == Some(action) {
                                         theme().primary_foreground
@@ -3030,68 +3204,68 @@ pub fn App() -> impl IntoElement {
                         )
                 });
 
-                let preview = scroll().max_h(px(250.0)).child(
-                    text(move || {
-                        let result = ai_result.get();
-                        if result.is_empty() {
-                            if ai_state.get() == AiState::Running {
-                                "生成中…".to_string()
+                let preview = view()
+                    .w_full()
+                    .min_h(px(96.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .border(px(1.0))
+                    .border_color(move || theme().border)
+                    .bg(move || theme().muted)
+                    .child(scroll().max_h(px(240.0)).child(
+                        text(move || {
+                            let result = ai_result.get();
+                            if result.is_empty() {
+                                if ai_state.get() == AiState::Running {
+                                    "生成中…".to_string()
+                                } else {
+                                    "选中文字后选择动作；续写会把光标前的内容作为上下文。".to_string()
+                                }
                             } else {
-                                "选中文字后选择动作；续写会把光标前的内容作为上下文。".to_string()
+                                result
                             }
-                        } else {
-                            result
-                        }
-                    })
-                    .text_size(px(14.0))
-                    .line_height(px(23.0)),
-                );
+                        })
+                        .text_size(px(14.0))
+                        .line_height(px(23.0))
+                        .text_color(move || theme().foreground),
+                    ));
 
+                // 空闲时没有可执行动作，底部那行就不出现，免得只剩一个按钮悬在半空。
                 let footer = view()
                     .flex_row()
                     .items_center()
-                    .justify_between()
+                    .justify_end()
                     .gap(px(6.0))
-                    .child(bar_button("设置", {
-                        let open_settings = open_settings.clone();
-                        move || open_settings()
-                    }))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when(ai_state.get() == AiState::Running, |el| {
-                                el.child(bar_button("停止", {
-                                    let stop = stop.clone();
-                                    move || stop()
-                                }))
-                            })
-                            .when(ai_state.get() == AiState::Done, |el| {
-                                el.child(bar_button("复制", {
-                                    let copy = copy.clone();
-                                    move || copy()
-                                }))
-                                .child(bar_button(
-                                    if selection.get().empty {
-                                        "插入"
-                                    } else {
-                                        "替换"
-                                    },
-                                    {
-                                        let apply = apply.clone();
-                                        move || apply()
-                                    },
-                                ))
-                            })
-                            .when(ai_state.get() == AiState::Failed, |el| {
-                                el.child(bar_button("重试", {
-                                    let start = start.clone();
-                                    let action = ai_action.get().unwrap_or(Action::Polish);
-                                    move || start(action)
-                                }))
-                            }),
-                    );
+                    .when(ai_state.get() == AiState::Running, |el| {
+                        el.child(bar_button("停止", {
+                            let stop = stop.clone();
+                            move || stop()
+                        }))
+                    })
+                    .when(ai_state.get() == AiState::Done, |el| {
+                        el.child(bar_button("复制", {
+                            let copy = copy.clone();
+                            move || copy()
+                        }))
+                        .child(primary_button(
+                            if selection.get().empty {
+                                "插入"
+                            } else {
+                                "替换"
+                            },
+                            {
+                                let apply = apply.clone();
+                                move || apply()
+                            },
+                        ))
+                    })
+                    .when(ai_state.get() == AiState::Failed, |el| {
+                        el.child(bar_button("重试", {
+                            let start = start.clone();
+                            let action = ai_action.get().unwrap_or(Action::Polish);
+                            move || start(action)
+                        }))
+                    });
 
                 view()
                     .absolute()
@@ -3104,12 +3278,12 @@ pub fn App() -> impl IntoElement {
                     .child(
                         view()
                             .w_full()
-                            .max_w(px(700.0))
+                            .max_w(px(680.0))
                             .max_h(px(520.0))
                             .flex_col()
-                            .gap(px(10.0))
-                            .p(px(14.0))
-                            .rounded(px(12.0))
+                            .gap(px(12.0))
+                            .p(px(16.0))
+                            .rounded(px(14.0))
                             .bg(move || theme().popover)
                             .border(px(1.0))
                             .border_color(move || theme().border)
@@ -3135,7 +3309,7 @@ pub fn App() -> impl IntoElement {
                                         )
                                     })
                                     .child(preview)
-                                    .child(footer),
+                                    .when(ai_state.get() != AiState::Idle, |el| el.child(footer)),
                             ),
                     )
                     .into_element()
@@ -3218,9 +3392,9 @@ pub fn App() -> impl IntoElement {
                     .child(
                         text(move || {
                             if ai_key_saved.get() {
-                                "Key 存在系统钥匙串；设置文件里不保存密钥。".to_string()
+                                "Key 存在本机设置文件，权限 0600。".to_string()
                             } else {
-                                "Key 尚未设置；保存后写入系统钥匙串。".to_string()
+                                "Key 尚未设置；保存后写入本机设置文件。".to_string()
                             }
                         })
                         .text_size(px(11.0))
@@ -3234,10 +3408,29 @@ pub fn App() -> impl IntoElement {
                         )
                     })
                     .child(
-                        view().flex_row().justify_end().child(bar_button("保存", {
-                            let save = save.clone();
-                            move || save()
-                        })),
+                        view().flex_row().justify_end().child(
+                            button()
+                                .test_id("ai-settings-save")
+                                .accessibility_label("保存")
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(move || theme().primary)
+                                .hover(|style| style.bg(move || theme().primary.opacity(0.88)))
+                                .focus_visible(|style| {
+                                    style.bg(move || theme().primary.opacity(0.88))
+                                })
+                                .on_press({
+                                    let save = save.clone();
+                                    move || save()
+                                })
+                                .child(
+                                    text("保存")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().primary_foreground),
+                                ),
+                        ),
                     );
 
                 view()
@@ -3305,6 +3498,7 @@ pub fn App() -> impl IntoElement {
                     .left(px(0.0))
                     .right(px(0.0))
                     .bottom(px(0.0))
+                    .bg(move || theme().background.opacity(0.55))
                     .flex_col()
                     .items_center()
                     .pt(px(80.0))
@@ -3390,13 +3584,18 @@ pub fn App() -> impl IntoElement {
                                                 })
                                                 .child(
                                                     view()
+                                                        .w(px(440.0))
                                                         .flex_col()
                                                         .child(
                                                             text(name)
                                                                 .text_size(px(12.0))
                                                                 .text_color(move || {
                                                                     theme().foreground
-                                                                }),
+                                                                })
+                                                                .whitespace_nowrap()
+                                                                .text_overflow(
+                                                                    nsh_core::EllipsizeMode::Tail,
+                                                                ),
                                                         )
                                                         .child(
                                                             text(parent)
@@ -3404,6 +3603,7 @@ pub fn App() -> impl IntoElement {
                                                                 .text_color(move || {
                                                                     theme().muted_foreground
                                                                 })
+                                                                .whitespace_nowrap()
                                                                 .text_overflow(
                                                                     nsh_core::EllipsizeMode::Middle,
                                                                 ),
@@ -3829,9 +4029,9 @@ fn find_bar(
         input()
             .value(move || value.get())
             .placeholder(placeholder)
-            .h(px(26.0))
-            .px(px(8.0))
-            .rounded(px(5.0))
+            .h(px(28.0))
+            .px(px(9.0))
+            .rounded(px(6.0))
             .test_id(placeholder)
             .border(px(1.0))
             .border_color(move || theme().input)
@@ -3853,7 +4053,7 @@ fn find_bar(
     view()
         .w_full()
         .px(px(14.0))
-        .py(px(6.0))
+        .py(px(7.0))
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -3861,14 +4061,15 @@ fn find_bar(
         .border_b(px(1.0))
         .border_color(move || theme().border)
         .bg(move || theme().card)
-        .child(view().w(px(200.0)).child(field(query, "查找")))
-        .child(view().w(px(160.0)).child(field(replacement, "替换为")))
+        .child(view().w(px(220.0)).child(field(query, "查找")))
+        .child(view().w(px(180.0)).child(field(replacement, "替换为")))
         .child(
             text(count)
+                .w(px(56.0))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(bar_button("区分大小写", {
+        .child(toggle_button("区分大小写", case, {
             let toggle_case = toggle_case.clone();
             move || toggle_case()
         }))
@@ -3888,19 +4089,9 @@ fn find_bar(
             let replace_all = replace_all.clone();
             move || replace_all()
         }))
-        .child(bar_button("关闭", {
+        .child(icon_button(Icon::Close, "关闭", "关闭查找", {
             let close = close.clone();
             move || close()
-        }))
-        .child(dynamic(move || {
-            if case.get() {
-                text("Aa")
-                    .text_size(px(11.0))
-                    .text_color(move || theme().primary)
-                    .into_element()
-            } else {
-                view().into_element()
-            }
         }))
 }
 
@@ -3938,9 +4129,9 @@ fn format_rail(
     };
     let separator = || {
         view()
-            .mx(px(4.0))
+            .mx(px(6.0))
             .w(px(1.0))
-            .h(px(16.0))
+            .h(px(14.0))
             .bg(move || theme().border)
     };
     view()
@@ -3950,97 +4141,266 @@ fn format_rail(
         .flex_row()
         .items_center()
         .gap(px(2.0))
-        .bg(move || theme().card)
         .border_b(px(1.0))
         .border_color(move || theme().border)
         .test_id("format-rail")
-        .child(
-            text("Aa")
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().muted_foreground)
-                .pr(px(4.0)),
-        )
-        .child(rail_button("H1", heading(1), "format-h1"))
-        .child(rail_button("H2", heading(2), "format-h2"))
-        .child(rail_button(
-            "¶",
-            run("setParagraph", serde_json::json!({})),
+        .child(rail_slot(
+            "format-h1",
+            "一级标题",
+            heading(1),
+            rail_glyph("H1", FontWeight::SEMIBOLD),
+        ))
+        .child(rail_slot(
+            "format-h2",
+            "二级标题",
+            heading(2),
+            rail_glyph("H2", FontWeight::SEMIBOLD),
+        ))
+        .child(rail_slot(
             "format-body",
+            "正文",
+            run("setParagraph", serde_json::json!({})),
+            rail_glyph("¶", FontWeight::MEDIUM),
         ))
         .child(separator())
-        .child(rail_button("B", mark("bold"), "format-bold"))
-        .child(rail_button("I", mark("italic"), "format-italic"))
-        .child(rail_button("S", mark("strike"), "format-strike"))
-        .child(rail_button("`", mark("code"), "format-code"))
+        .child(rail_slot(
+            "format-bold",
+            "加粗",
+            mark("bold"),
+            icon(Icon::Bold, 16.0),
+        ))
+        .child(rail_slot(
+            "format-italic",
+            "斜体",
+            mark("italic"),
+            icon(Icon::Italic, 16.0),
+        ))
+        .child(rail_slot(
+            "format-strike",
+            "删除线",
+            mark("strike"),
+            icon(Icon::Strike, 16.0),
+        ))
+        .child(rail_slot(
+            "format-code",
+            "行内代码",
+            mark("code"),
+            icon(Icon::Code, 16.0),
+        ))
         .child(separator())
-        .child(rail_button(
-            "•",
-            run("toggleBulletList", serde_json::json!({})),
+        .child(rail_slot(
             "format-bullet",
+            "无序列表",
+            run("toggleBulletList", serde_json::json!({})),
+            icon(Icon::ListBullet, 16.0),
         ))
-        .child(rail_button(
-            "1.",
-            run("toggleOrderedList", serde_json::json!({})),
+        .child(rail_slot(
             "format-ordered",
+            "有序列表",
+            run("toggleOrderedList", serde_json::json!({})),
+            icon(Icon::ListOrdered, 16.0),
         ))
-        .child(rail_button(
-            "☑",
-            run("toggleTaskList", serde_json::json!({})),
+        .child(rail_slot(
             "format-task",
+            "任务列表",
+            run("toggleTaskList", serde_json::json!({})),
+            icon(Icon::ListTask, 16.0),
         ))
-        .child(rail_button(
-            "❝",
-            run("toggleBlockquote", serde_json::json!({})),
+        .child(rail_slot(
             "format-quote",
+            "引用",
+            run("toggleBlockquote", serde_json::json!({})),
+            icon(Icon::Quote, 16.0),
         ))
         .child(separator())
-        .child(rail_button(
-            "</>",
-            run("toggleCodeBlock", serde_json::json!({})),
+        .child(rail_slot(
             "format-codeblock",
+            "代码块",
+            run("toggleCodeBlock", serde_json::json!({})),
+            icon(Icon::CodeBlock, 16.0),
         ))
-        .child(rail_button(
-            "—",
-            run("setHorizontalRule", serde_json::json!({})),
+        .child(rail_slot(
             "format-rule",
+            "分隔线",
+            run("setHorizontalRule", serde_json::json!({})),
+            icon(Icon::Rule, 16.0),
         ))
-        .child(rail_button(
-            "▦",
+        .child(rail_slot(
+            "format-table",
+            "插入表格",
             {
                 let insert_table = insert_table.clone();
                 move || insert_table()
             },
-            "format-table",
+            icon(Icon::Table, 16.0),
         ))
-        .child(rail_button(
-            "▧",
+        .child(rail_slot(
+            "format-image",
+            "插入图片",
             {
                 let insert_image = insert_image.clone();
                 move || insert_image()
             },
-            "format-image",
+            icon(Icon::Image, 16.0),
         ))
 }
 
-fn rail_button(label: &'static str, on_press: impl Fn() + 'static, test_id: &'static str) -> View {
+/// 图标按钮的悬停提示。图标没有可见文字，动作名和快捷键要靠它补上。
+fn hint_bubble(hint: impl IntoReactive<SharedString>) -> AnyElement {
     view()
-        .w(px(28.0))
-        .h(px(25.0))
+        .px(px(8.0))
+        .py(px(4.0))
         .rounded(px(6.0))
-        .items_center()
-        .justify_center()
-        .test_id(test_id)
-        .hover(|s| s.bg(move || theme().accent))
-        .on_press(on_press)
+        .bg(move || theme().popover)
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .shadow_sm()
         .child(
-            text(label)
+            text(hint)
                 .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().foreground),
         )
+        .into_element()
 }
 
+/// 格式栏的悬停提示：作为按钮子节点挂上去，放在下方，不盖住上方标签栏。
+fn hint_below(hint: &'static str) -> AnyElement {
+    overlay()
+        .hint(Duration::from_millis(500))
+        .placement(Placement::Bottom)
+        .offset(px(6.0))
+        .margin(px(4.0))
+        .pointer_events(PointerEvents::None)
+        .child(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(move || theme().popover)
+                .border(px(1.0))
+                .border_color(move || theme().border)
+                .shadow_sm()
+                .child(
+                    text(hint)
+                        .text_size(px(11.0))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+        .into_element()
+}
+
+/// 顶部工具与格式工具栏的按钮外壳：走 NSH 的 button 组件，
+/// 这样角色、键盘焦点、选中状态和无障碍名都由组件负责。
+fn icon_toggle(
+    icon_kind: Icon,
+    label: &'static str,
+    hint: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    view().window_drag(false).child(
+        button()
+            .w(px(32.0))
+            .h(px(30.0))
+            .rounded(px(7.0))
+            .items_center()
+            .justify_center()
+            .test_id(label)
+            .accessibility_label(label)
+            .selected(move || active())
+            .text_color(move || {
+                if active() {
+                    theme().foreground
+                } else {
+                    theme().foreground.opacity(0.72)
+                }
+            })
+            .bg(move || {
+                if active() {
+                    theme().accent
+                } else {
+                    theme().background.opacity(0.0)
+                }
+            })
+            .hover(|s| s.bg(move || theme().accent))
+            .focus_visible(|s| s.bg(move || theme().accent))
+            .tooltip(hint_bubble(hint))
+            .on_press(on_press)
+            .child(icon(icon_kind, 17.0)),
+    )
+}
+
+/// 不会点亮的图标按钮。
+fn icon_button(
+    icon_kind: Icon,
+    label: &'static str,
+    hint: &'static str,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    icon_toggle(icon_kind, label, hint, || false, on_press)
+}
+
+/// 工具栏里分组之间的竖线。
+fn bar_divider() -> impl IntoElement {
+    view()
+        .mx(px(5.0))
+        .w(px(1.0))
+        .h(px(16.0))
+        .bg(move || theme().border)
+}
+
+/// 格式栏的按钮外壳：字形或图标由调用处给。
+fn rail_slot(
+    test_id: &'static str,
+    label: &'static str,
+    on_press: impl Fn() + 'static,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    view().window_drag(false).child(
+        button()
+            .w(px(32.0))
+            .h(px(26.0))
+            .rounded(px(7.0))
+            .items_center()
+            .justify_center()
+            .text_color(move || theme().foreground.opacity(0.82))
+            .test_id(test_id)
+            .accessibility_label(label)
+            .hover(|s| s.bg(move || theme().accent))
+            .focus_visible(|s| s.bg(move || theme().accent))
+            .on_press(on_press)
+            .child(content)
+            .child(hint_below(label)),
+    )
+}
+
+/// 用字形当图标的格式按钮（H1、H2、¶）。
+fn rail_glyph(label: &'static str, weight: FontWeight) -> impl IntoElement {
+    text(label)
+        .text_size(px(11.5))
+        .font_weight(weight)
+        .text_color(move || theme().foreground)
+}
+
+fn bar_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> impl IntoElement {
+    let label: SharedString = label.into();
+    view().window_drag(false).child(
+        button()
+            .px(px(9.0))
+            .py(px(4.0))
+            .mr(px(2.0))
+            .rounded(px(6.0))
+            .hover(|s| s.bg(move || theme().accent))
+            .on_press(on_press)
+            .child(
+                text(label)
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+            ),
+    )
+}
+
+/// 文字切换按钮：打开时底色点亮。
 fn toggle_button(
     label: impl Into<SharedString>,
     active: Signal<bool>,
@@ -4051,16 +4411,17 @@ fn toggle_button(
         button()
             .px(px(9.0))
             .py(px(4.0))
-            .mr(px(2.0))
-            .rounded(px(5.0))
+            .rounded(px(6.0))
+            .selected(move || active.get())
             .bg(move || {
                 if active.get() {
                     theme().accent
                 } else {
-                    theme().card
+                    theme().background.opacity(0.0)
                 }
             })
-            .hover(|s| s.bg(move || theme().accent.opacity(0.7)))
+            .hover(|s| s.bg(move || theme().accent))
+            .focus_visible(|s| s.bg(move || theme().accent))
             .on_press(on_press)
             .child(text(label).text_size(px(12.0)).text_color(move || {
                 if active.get() {
@@ -4072,23 +4433,31 @@ fn toggle_button(
     )
 }
 
-fn bar_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> impl IntoElement {
+/// 主操作按钮：一个界面里只放一个，用来标示下一步。
+fn primary_button(
+    label: impl Into<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     let label: SharedString = label.into();
     view().window_drag(false).child(
         button()
-            .px(px(9.0))
-            .py(px(4.0))
-            .mr(px(2.0))
-            .rounded(px(5.0))
-            .hover(|s| s.bg(move || theme().accent))
+            .px(px(14.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(move || theme().primary)
+            .hover(|s| s.bg(move || theme().primary.opacity(0.88)))
             .on_press(on_press)
             .child(
                 text(label)
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground),
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().primary_foreground),
             ),
     )
 }
+
+/// 侧栏宽度：最近文件的路径按它留出可用宽度做省略。
+const SIDEBAR_WIDTH: f32 = 248.0;
 
 fn sidebar_empty(label: &'static str) -> View {
     view().px(px(8.0)).py(px(4.0)).child(
@@ -4103,6 +4472,7 @@ fn sidebar_view(
     outline: Signal<Vec<OutlineItem>>,
     recent: Signal<Vec<String>>,
     doc_path: Signal<Option<PathBuf>>,
+    current_heading: Signal<Option<usize>>,
     open_doc: Rc<dyn Fn(PathBuf)>,
     document: Rc<RefCell<Document>>,
     close: Rc<dyn Fn()>,
@@ -4115,21 +4485,33 @@ fn sidebar_view(
         }
         items
             .into_iter()
-            .map(|item| {
+            .enumerate()
+            .map(|(index, item)| {
                 let indent = px(6.0 + f32::from(item.level.saturating_sub(1)) * 12.0);
                 let text_value = item.text.clone();
                 let pos = item.pos;
                 let document = document.clone();
                 view()
+                    .w_full()
                     .pl(indent)
-                    .py(px(3.0))
+                    .pr(px(8.0))
+                    .py(px(4.0))
                     .rounded(px(6.0))
+                    .bg(move || {
+                        if current_heading.get() == Some(index) {
+                            theme().accent
+                        } else {
+                            theme().card.opacity(0.0)
+                        }
+                    })
                     .hover(|s| s.bg(move || theme().accent))
                     .on_press(move || document.borrow().goto(pos))
                     .child(
                         text(text_value)
-                            .text_size(px(12.0))
-                            .text_color(move || theme().foreground),
+                            .text_size(px(12.5))
+                            .text_color(move || theme().foreground)
+                            .whitespace_nowrap()
+                            .text_overflow(nsh_core::EllipsizeMode::Tail),
                     )
             })
             .collect::<Vec<_>>()
@@ -4156,6 +4538,7 @@ fn sidebar_view(
                     .unwrap_or_default();
                 let open = open_doc.clone();
                 view()
+                    .w_full()
                     .py(px(5.0))
                     .px(px(8.0))
                     .rounded(px(6.0))
@@ -4163,7 +4546,7 @@ fn sidebar_view(
                         if active {
                             theme().accent
                         } else {
-                            theme().background
+                            theme().card.opacity(0.0)
                         }
                     })
                     .hover(|s| s.bg(move || theme().accent))
@@ -4181,6 +4564,7 @@ fn sidebar_view(
                             )
                             .child(
                                 text(parent)
+                                    .w(px(SIDEBAR_WIDTH - 44.0))
                                     .text_size(px(10.0))
                                     .text_color(move || theme().muted_foreground)
                                     .whitespace_nowrap()
@@ -4200,55 +4584,71 @@ fn sidebar_view(
         SidebarKind::Recent => recent_rows(),
     };
     view()
-        .w(px(248.0))
+        .w(px(SIDEBAR_WIDTH))
         .h_full()
         .flex_col()
         .border_r(px(1.0))
         .border_color(move || theme().border)
-        .bg(move || theme().background)
+        .bg(move || theme().card)
         .child(
             view()
-                .h(px(34.0))
-                .px(px(12.0))
+                .h(px(36.0))
+                .pl(px(14.0))
+                .pr(px(6.0))
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .border_b(px(1.0))
-                .border_color(move || theme().border)
                 .child(
                     text(title)
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(bar_button("‹", {
-                    let close = close.clone();
-                    move || close()
-                })),
+                .child(
+                    view().pr(px(2.0)).child(icon_button(
+                        Icon::ChevronLeft,
+                        "关闭侧栏",
+                        "关闭侧栏",
+                        {
+                            let close = close.clone();
+                            move || close()
+                        },
+                    )),
+                ),
         )
         .child(
             scroll().flex_1().child(
                 view()
-                    .p(px(12.0))
+                    .px(px(8.0))
+                    .py(px(8.0))
                     .flex_col()
-                    .gap(px(16.0))
-                    .child(view().flex_col().gap(px(2.0)).children(rows)),
+                    .gap(px(2.0))
+                    .children(rows),
             ),
         )
 }
 
 fn status_text(stats: Stats) -> String {
-    if stats.words == 0 {
-        return String::new();
-    }
-    format!(
-        "{} 字 · {} 字符 · {} 行 · 约 {} 分钟",
-        stats.words, stats.chars, stats.lines, stats.minutes
-    )
+    format!("{} 字 · 约 {} 分钟", stats.words, stats.minutes)
 }
 
+/// 状态栏右侧的分隔符。
+fn status_separator() -> impl IntoElement {
+    view()
+        .w(px(1.0))
+        .h(px(9.0))
+        .bg(move || theme().border)
+}
+
+/// 状态栏路径：主目录缩成 ~，其余原样。
 fn display_path(path: &Path) -> String {
-    path.to_string_lossy().to_string()
+    match dirs::home_dir() {
+        Some(home) => match path.strip_prefix(&home) {
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => path.display().to_string(),
+        },
+        None => path.display().to_string(),
+    }
 }
 
 fn running_tests() -> bool {
@@ -4278,53 +4678,55 @@ fn editor_classes(focus: bool, font_size: f32, line_height: f32) -> RichEditorCl
     classes.placeholder = Some("text-muted-foreground".into());
     classes.focused_node = Some("opacity-100!".into());
     let mut nodes = BTreeMap::new();
+    // 段落间距按 4px 台阶收紧：行距 1.75 下 10px 能让段落分得开又不散。
     nodes.insert(
         "paragraph".into(),
-        format!("text-[{font_size}px] leading-[{line_height}] my-3{dim}"),
+        format!("text-[{font_size}px] leading-[{line_height}] my-[10px]{dim}"),
     );
     nodes.insert(
         "heading[level=1]".into(),
-        format!("text-3xl font-bold leading-tight mt-8 mb-4{dim}"),
+        format!("text-3xl font-bold leading-tight mt-[30px] mb-[12px]{dim}"),
     );
     nodes.insert(
         "heading[level=2]".into(),
-        format!("text-2xl font-semibold leading-tight mt-7 mb-3{dim}"),
+        format!("text-2xl font-semibold leading-tight mt-[28px] mb-[10px]{dim}"),
     );
     nodes.insert(
         "heading[level=3]".into(),
-        format!("text-xl font-semibold leading-snug mt-6 mb-2{dim}"),
+        format!("text-xl font-semibold leading-snug mt-[22px] mb-[8px]{dim}"),
     );
     nodes.insert(
         "heading[level=4]".into(),
-        format!("text-lg font-semibold leading-snug mt-5 mb-2{dim}"),
+        format!("text-lg font-semibold leading-snug mt-[18px] mb-[6px]{dim}"),
     );
     nodes.insert(
         "heading[level=5]".into(),
-        format!("text-base font-semibold leading-snug mt-4 mb-1{dim}"),
+        format!("text-base font-semibold leading-snug mt-[16px] mb-[4px]{dim}"),
     );
     nodes.insert(
         "heading[level=6]".into(),
-        format!("text-sm font-semibold leading-snug mt-4 mb-1{dim}"),
+        format!("text-sm font-semibold leading-snug mt-[16px] mb-[4px]{dim}"),
     );
     nodes.insert(
         "blockquote".into(),
-        format!("border-l-2 border-border pl-4 text-muted-foreground my-4{dim}"),
+        format!("border-l-2 border-border pl-4 text-muted-foreground my-[14px]{dim}"),
     );
-    nodes.insert("bulletList".into(), "pl-6 my-2".into());
-    nodes.insert("orderedList".into(), "pl-6 my-2".into());
-    nodes.insert("listItem".into(), "my-1".into());
-    nodes.insert(
-        "codeBlock".into(),
-        format!("font-mono text-sm bg-muted rounded-md p-4 my-4{dim}"),
-    );
-    nodes.insert("horizontalRule".into(), format!("my-6{dim}"));
-    nodes.insert("image".into(), format!("my-4 rounded-md{dim}"));
-    nodes.insert("table".into(), "my-4 w-full border-collapse".into());
+    nodes.insert("bulletList".into(), "pl-6 my-[8px]".into());
+    nodes.insert("orderedList".into(), "pl-6 my-[8px]".into());
+    // 列表项内的段落已带上下边距，这里再加就会把清单拉得很稀。
+    nodes.insert("listItem".into(), "my-0".into());
+    // 代码块的外框、内边距和上下间距由 code_block.rs 的 NodeView 负责，
+    // 这里只保留排版，避免两层容器叠加。
+    nodes.insert("codeBlock".into(), format!("font-mono text-sm{dim}"));
+    nodes.insert("horizontalRule".into(), format!("my-[24px]{dim}"));
+    nodes.insert("image".into(), format!("my-[18px] rounded-md{dim}"));
+    // 表格按内容宽度排，不撑满整栏；否则右侧会留出一大片空白。
+    nodes.insert("table".into(), format!("my-[16px] text-sm border-collapse{dim}"));
     nodes.insert("tableRow".into(), "border-b border-border".into());
-    nodes.insert("tableCell".into(), "border border-border px-3 py-2".into());
+    nodes.insert("tableCell".into(), "border border-border px-3 py-[6px]".into());
     nodes.insert(
         "tableHeader".into(),
-        "border border-border px-3 py-2 bg-muted font-semibold".into(),
+        "border border-border px-3 py-[6px] bg-muted font-semibold".into(),
     );
     classes.nodes = Some(nodes);
 
