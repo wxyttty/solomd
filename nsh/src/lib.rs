@@ -56,6 +56,8 @@ fn native(_registry: &mut nsh_core::element::Registry) {}
 
 static INITIAL_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 static ACTIVATION_SCHEDULED: OnceLock<()> = OnceLock::new();
+/// 只在进程内第一次激活时把窗口居中，避免启动期间的重复激活覆盖用户摆好的位置。
+static ACTIVATION_CENTERED: OnceLock<()> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AiState {
@@ -3816,7 +3818,7 @@ fn activate_app() {
         #[cfg(target_os = "macos")]
         {
             use objc2::MainThreadMarker;
-            use objc2_app_kit::{NSApplication, NSWindowCollectionBehavior};
+            use objc2_app_kit::NSApplication;
 
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
@@ -3831,14 +3833,23 @@ fn activate_app() {
                 };
                 area(a).total_cmp(&area(b))
             }) {
-                window.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces);
-                window.center();
+                // 不设 CanJoinAllSpaces，也不调 orderFrontRegardless：前者让窗口
+                // 脱离台前调度（Stage Manager）的分组，切到别的应用时它留在原地
+                // 被遮挡，而不是收进左侧缩略图条；后者会把窗口强行压在别人的上面。
+                if ACTIVATION_CENTERED.set(()).is_ok() {
+                    window.center();
+                }
                 window.deminiaturize(None);
                 window.makeKeyAndOrderFront(None);
-                window.orderFrontRegardless();
             }
         }
     });
+}
+
+/// 同一个文件可能以符号链接的不同写法出现（macOS 的 /tmp 与 /private/tmp），
+/// 打开前按真实路径判断，避免同一文件开出两个标签。
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn tab_label(path: Option<&Path>) -> String {
