@@ -233,6 +233,7 @@ pub fn App() -> impl IntoElement {
     let source_editor = component_ref::<nsh_base::Editor>();
     let scroll_offset = signal(0.0f32);
     let scroll_viewport = signal(680.0f32);
+    let scroll_content = signal(0.0f32);
     let message = signal(initial_error);
     if recovered > 0 {
         message.set(Some(format!(
@@ -2911,7 +2912,25 @@ pub fn App() -> impl IntoElement {
                         .flex_1()
                         .h_full()
                         .flex_col()
+                        .relative()
                         .overflow_hidden()
+                        // 阅读进度：顶部 2px 细线，随滚动偏移按内容比例伸长。
+                        .child(
+                            view()
+                                .absolute()
+                                .top(px(0.0))
+                                .left(px(0.0))
+                                .right(px(0.0))
+                                .h(px(2.0))
+                                .child(
+                                    view().h_full().w(move || {
+                                        let content = scroll_content.get();
+                                        let viewport = scroll_viewport.get();
+                                        let max = (content - viewport).max(1.0);
+                                        relative((scroll_offset.get() / max).clamp(0.0, 1.0))
+                                    }).bg(move || theme().primary),
+                                ),
+                        )
                         .child({
                             let start_open = open_dialog.clone();
                             dynamic({
@@ -2998,6 +3017,7 @@ pub fn App() -> impl IntoElement {
                                 .on_scroll(move |event: &ScrollEvent| {
                                     scroll_offset.set(event.offset.y.0);
                                     scroll_viewport.set(event.size.height.0);
+                                    scroll_content.set(event.content_size.height.0);
                                 })
                                 .child(
                                     // 撑满滚动视口：否则内容比视口短时，居中容器只按内容
@@ -3020,6 +3040,7 @@ pub fn App() -> impl IntoElement {
                                                 let doc_for_selection = doc.clone();
                                                 let scroll_caret = scroll_caret.clone();
                                                 let refresh_for_drop = refresh.clone();
+                                                let format_bubble = format.clone();
                                                 let message_for_drop = message;
                                                 move || {
                                                     let focus = focus_mode.get();
@@ -3107,6 +3128,7 @@ pub fn App() -> impl IntoElement {
                                                     } else {
                                                         let cb = on_change.clone();
                                                         let open = open_ai.clone();
+                                                        let format = format_bubble.clone();
                                                         let doc_for_selection =
                                                             doc_for_selection.clone();
                                                         let drop_doc = doc_for_selection.clone();
@@ -3258,16 +3280,58 @@ pub fn App() -> impl IntoElement {
                                                                 return view().into_element();
                                                             }
                                                             let open = open.clone();
+                                                            let format = format.clone();
+                                                            let mark = |name: &'static str| {
+                                                                let format = format.clone();
+                                                                move || {
+                                                                    format(
+                                                                        "toggleMark",
+                                                                        serde_json::json!({
+                                                                            "name": name
+                                                                        }),
+                                                                    )
+                                                                }
+                                                            };
                                                             view()
-                                                                .px(px(6.0))
-                                                                .py(px(4.0))
-                                                                .rounded(px(7.0))
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(2.0))
+                                                                .px(px(4.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(8.0))
                                                                 .bg(move || theme().popover)
                                                                 .border(px(1.0))
                                                                 .border_color(move || {
                                                                     theme().border
                                                                 })
                                                                 .shadow_sm()
+                                                                .child(bubble_format_button(
+                                                                    "加粗所选",
+                                                                    Icon::Bold,
+                                                                    mark("bold"),
+                                                                ))
+                                                                .child(bubble_format_button(
+                                                                    "斜体所选",
+                                                                    Icon::Italic,
+                                                                    mark("italic"),
+                                                                ))
+                                                                .child(bubble_format_button(
+                                                                    "删除线所选",
+                                                                    Icon::Strike,
+                                                                    mark("strike"),
+                                                                ))
+                                                                .child(bubble_format_button(
+                                                                    "行内代码所选",
+                                                                    Icon::Code,
+                                                                    mark("code"),
+                                                                ))
+                                                                .child(
+                                                                    view()
+                                                                        .mx(px(3.0))
+                                                                        .w(px(1.0))
+                                                                        .h(px(16.0))
+                                                                        .bg(move || theme().border),
+                                                                )
                                                                 .child(bar_button(
                                                                     "AI 写作",
                                                                     move || open(),
@@ -4646,6 +4710,45 @@ fn icon_button(
     icon_toggle(icon_kind, label, hint, || false, on_press)
 }
 
+/// 选区浮动条上的格式按钮：图标、无障碍名与悬停提示。
+fn bubble_format_button(
+    label: &'static str,
+    icon_kind: Icon,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    view().window_drag(false).child(
+        button()
+            .w(px(24.0))
+            .h(px(24.0))
+            .rounded(px(5.0))
+            .items_center()
+            .justify_center()
+            .accessibility_label(label)
+            .hover(|style| style.bg(move || theme().accent))
+            .focus_visible(|style| style.bg(move || theme().accent))
+            .tooltip(hint_bubble(label))
+            .on_press(on_press)
+            .child(icon(icon_kind, 15.0)),
+    )
+}
+
+/// 快捷键速查里的键帽。
+fn keycap(keys: &'static str) -> impl IntoElement {
+    view()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .child(
+            text(keys)
+                .text_size(px(11.0))
+                .font_family("monospace")
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
 /// 工具栏里分组之间的竖线。
 fn bar_divider() -> impl IntoElement {
     view()
@@ -4755,11 +4858,7 @@ fn shortcut_sheet() -> impl IntoElement {
                                 .justify_between()
                                 .gap(px(24.0))
                                 .child(text(*label).text_size(px(12.0)))
-                                .child(
-                                    text(*keys)
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().muted_foreground),
-                                )
+                                .child(keycap(keys))
                         }))
                 }),
         )
