@@ -10,7 +10,7 @@
 - **图片**：粘贴或拖入图片，复制到文档同目录的 `assets/`，编辑时用绝对路径渲染，保存时写回相对路径。
 - **代码、图表与公式**：代码块按语言做语法高亮；` ```mermaid ` 围栏在富文本中直接渲染为 SVG；`[toc]` 渲染为可点击目录；`$...$` 与 `$$...$$` 用 RaTeX 原生渲染。源码模式可改回围栏或 TeX 源码。
 - **排版**：居中的阅读栏、明暗/跟随系统外观、专注模式（当前块高亮，其余淡化，`⌘⇧F` 或标题栏「专注」）、打字机模式（光标行保持在视口上方约 42%，`⌘⇧T` 或标题栏「打字机」）；暖纸、石墨、青瓷、玫瑰松、北欧五套配色，各自带浅色/深色。
-- **导出与打印**：菜单可导出独立 HTML（内联主题、本地图片嵌成 data URI）、PDF、Word（docx）、ePub 与 LaTeX；PDF 走 `pandoc` + `typst`，保留中文排版；打印预览生成 PDF 后交给系统查看器。
+- **导出与打印**：菜单可导出独立 HTML（内联主题、本地图片嵌成 data URI）、PDF、Word（docx）、ePub 与 Typst（`.typ`）；转换器优先用 `weavon`，找不到时回退 `pandoc`。PDF 有三种排版模板（阅读稿 / 打印稿 / 手稿，文件菜单「PDF 排版模板」切换），统一 A4、宋体正文、Menlo 代码、保留语法高亮，打印预览与导出共用同一模板。
 - **多标签页**：同一窗口用标签页并排多篇文档；打开文件、`⌘T` 或标签栏 `+` 新建标签，关闭标签前会保存有路径的文档。每个标签保留自己的撤销历史、滚动位置和源码模式；重复打开当前文件不会新建标签。退出后再次启动会恢复上次打开的有路径标签和当前标签；带启动文件参数时只打开该文件。
 - **配色**：暖纸、石墨、青瓷、玫瑰松、北欧五套内置配色，也可从查看菜单导入 NSH 主题 JSON。
 - **插入与表格**：插入菜单可放图片、3×3 表格与目录；点击表格行/列把手会弹出内置菜单，可增删行列、合并/拆分单元格、切换表头或删除表格。
@@ -20,7 +20,7 @@
 - **文件安全**：每 2 秒检查磁盘 mtime；文件被其他工具修改时，干净的文档自动重载，有未保存修改时提示并暂停自动保存；保存前还会校验磁盘版本，冲突时拒绝覆盖，可从文件菜单重新载入。
 - **中文细节**：编辑菜单可修复 `**（重点）**` 这类 CommonMark 不识别、紧贴中文括号的加粗写法。
 - **状态栏**：光标行列、字数、字符数、行数、阅读时间。
-- **AI 写作**：选中文字后可右键或从 AI 菜单选择改写/续写/翻译/格式化/润色；续写用光标前的文本作上下文。结果不直接覆盖原文，而是在原位置插入「原文 / AI 建议」并排复核块，点接受才替换，拒绝用撤销恢复原文格式。复核期间文档只读，AI 生成或复核期间不能切换标签、关闭或重新载入。只接 OpenAI 兼容接口；API key 存本机 `settings.json`（权限 0600），不写日志，也不使用系统钥匙串。AI 设置是独立弹窗，不会在打开 AI 面板时强制出现。
+- **AI 写作**：选中文字后可点浮出的「AI 写作」或从 AI 菜单选择改写/续写/翻译/格式化/润色，AI 面板标题栏的「动作」菜单同样可选；续写用光标前的文本作上下文。结果不直接覆盖原文，而是在原位置插入「原文 / AI 建议」并排复核块，点接受才替换，拒绝用撤销恢复原文格式。复核期间文档只读，AI 生成或复核期间不能切换标签、关闭或重新载入。只接 OpenAI 兼容接口；API key 存本机 `settings.json`（权限 0600），不写日志，也不使用系统钥匙串。AI 设置是独立弹窗，不会在打开 AI 面板时强制出现。
 
 ## 不做什么
 
@@ -30,7 +30,7 @@
 
 ## 构建
 
-需要 Rust 1.97 或更新版本。NSH 固定 **0.8.0 stable**，不追 nightly。
+需要 Rust 1.97 或更新版本。NSH 固定 **0.10.0 stable**，不追 nightly。
 
 ```sh
 cd nsh
@@ -46,7 +46,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` 是 NSH 0.8.0 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；已安装 `nsh` 0.8.0 CLI，`nsh check` 与 `nsh build` 已验证。PDF/Word/ePub/LaTeX 导出需要 `pandoc`，PDF 还需要 `typst`（`brew install pandoc typst`）；未安装时只会报错，不影响编辑。
+`nsh/` 是 NSH 0.10.0 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；`nsh` CLI 需 0.10 及以上（`nsh upgrade`），`nsh check` 与 `nsh build` 已验证。PDF/Word/ePub/Typst 导出需要 `weavon` 或 `pandoc`（`brew install weavon`），PDF 还需要 `typst`（`brew install typst`）；未安装时只会报错，不影响编辑。
 
 ```sh
 nsh package --target macos
@@ -59,7 +59,7 @@ nsh package --target macos
 3. 选中一段文字，点浮出的「AI 写作」，选择动作。
 4. 首次使用 AI 前，从 AI 面板的「设置」或 AI 菜单打开独立设置窗口，填 provider、base URL、模型和 API key。
 5. `⌘⇧1` 打开大纲，`⌘⇧2` 打开最近文件；`⌘/` 切换源码模式。
-6. `⌘F` 查找替换，`⌘P` 快速打开最近文件，`⌘T` 新建标签页，`⌘W` 关闭标签页；文件菜单可导出 HTML/PDF/Word/ePub/LaTeX。
+6. `⌘F` 查找替换，`⌘P` 快速打开最近文件，`⌘T` 新建标签页，`⌘W` 关闭标签页；文件菜单可导出 HTML/PDF/Word/ePub/Typst。
 7. 查看菜单或标题栏按钮可切换专注模式与打字机模式；快捷键分别是 `⌘⇧F` 和 `⌘⇧T`。
 
 ## 设计取舍
@@ -79,7 +79,7 @@ nsh/
   src/ai.rs       OpenAI 兼容流式客户端、五项动作提示词
   src/highlight.rs syntect 代码块高亮（RichEditor decorations）
   src/mermaid.rs  Mermaid 围栏 ↔ atom 节点、SVG 渲染
-  src/export.rs   HTML 导出、pandoc/typst PDF 导出
+  src/export.rs   HTML 导出、PDF 排版模板、weavon（缺省 pandoc）/typst 导出
   src/find.rs     当前文档查找匹配（UTF-16 位置）
   src/code_block.rs 代码块语言标签与复制按钮
   src/image_view.rs 图片点击与 lightbox
@@ -95,7 +95,7 @@ docs/adr/         架构决策
 
 - macOS 已验证：编译、单元测试、UI 测试、真实窗口启动。
 - Windows/Linux 代码保持可编译方向，尚未验证。
-- 系统打印对话框未接入，打印走“打印预览”生成 PDF；Mermaid、公式与脚注使用源码模式编辑源码；HTML 导出保留公式的 TeX 文本，PDF/Word/ePub/LaTeX 由 pandoc 排版。
+- 系统打印对话框未接入，打印走“打印预览”生成 PDF；Mermaid、公式与脚注使用源码模式编辑源码；HTML 导出保留公式的 TeX 文本，PDF/Word/ePub/Typst 由 weavon 或 pandoc 排版。
 - 每个标签持有独立 `Document` 与历史栈，切换后撤销/重做仍可用；滚动位置和源码模式不随标签恢复。
 
 ## 许可与致谢

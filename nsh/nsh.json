@@ -3,7 +3,7 @@
   "id": "app.solomd.editor",
   "version": "0.1.19",
   "build": 20,
-  "nsh": ">=0.8.0, <0.9",
+  "nsh": ">=0.10, <0.11",
   "rust": ".",
   "root": "App",
   "appearance": "system",

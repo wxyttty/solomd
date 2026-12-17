@@ -42,8 +42,9 @@
 
 ## 技术底座
 
-- NSH 固定 0.8.0 stable（`nsh-core` / `nsh-base` / `nsh-platform-macos`）；不得切 nightly 或 git main。
-- 升级 NSH 时，必须同时改 `nsh/Cargo.toml` 的三处版本并跑通 smoke。
+- NSH 固定 0.10.0 stable（`nsh-core` / `nsh-base` / `nsh-platform-macos`）；不得切 nightly 或 git main。
+- 升级 NSH 时，必须同时改 `nsh/Cargo.toml` 的五处版本（三个 `[dependencies]` 加 `nsh-engine`、`nsh-testing`）并跑通 smoke。
+- 导出走 `weavon`，缺省回退 `pandoc`；PDF 两者都只经 `typst` 出字，缺 `typst` 时报错而不是交出汉字为 `?` 的 PDF。
 - 纯 Rust，无 TSX/JS 运行时；不得引入 QuickJS、webview 编辑器或 Tauri。
 - RichEditor 是编辑器内核；新增编辑能力优先用 schema/extension/command/node view，不得另写第二套富文本编辑器。
 - 不得在 app 内 fork NSH 源码；需要特殊行为时在 `nsh/src` 封装。

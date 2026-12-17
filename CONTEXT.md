@@ -14,13 +14,14 @@
 | 编辑期绝对路径 | 富文本会话里的图片 `src` 用绝对路径，保证能解码；保存时转回相对路径 |
 | AI 动作 | 改写、续写、翻译、格式化、润色五项写作操作 |
 | AI 目标 | 触发 AI 的位置：有选区时是选区，续写时是光标前的文本 |
-| AI 预览 | AI 流式输出在底部浮层中的结果；可替换、插入、复制、重试、停止 |
+| AI 预览 | AI 流式输出在底部浮层中的结果，按 Markdown 渲染（`TextView` 增量解析）；可替换、插入、复制、重试、停止 |
+| AI 动作菜单 | AI 面板标题栏的「动作」菜单；五项动作不再挂在正文右键菜单上 |
 | provider | AI 供应商名称 |
 | base URL | OpenAI 兼容服务的根地址；请求打到 `<base>/chat/completions` |
 | 本机密钥 | AI API key 存在 `settings.json` 的 `ai.api_key`，文件权限 0600；不用系统钥匙串 |
 | 设置 | `~/Library/Application Support/solomd/settings.json`；最近文件、阅读宽度、外观、AI 连接信息 |
 | 专注模式 | 只让当前块保持不透明，其余块降低透明度的排版模式 |
-| NSH | Longbridge 的 Native Shell，Rust 原生 UI 框架；本产品固定 0.8.0 |
+| NSH | Longbridge 的 Native Shell，Rust 原生 UI 框架；本产品固定 0.10.0 |
 | RichEditor | NSH 的 ProseMirror/Tiptap 风格富文本编辑器；文档、选区、事务、插件都在 Rust 中 |
 | EditorSession | RichEditor 的共享会话句柄；视图和业务代码通过它读写同一个文档 |
 | ExtensionManager | 把 starter kit 与 table kit 解析成 schema、插件和命令表的对象 |
@@ -29,7 +30,7 @@
 | 代码高亮 | syntect 把代码块 token 颜色算成 RichEditor 行内 decorations；不改文档内容 |
 | Mermaid 节点 | 编辑器内的 `mermaid` atom 节点，attrs.source 存围栏原文；保存时转回 ```mermaid 围栏 |
 | 导出 HTML | 用 `markdown` crate 转 GFM HTML，内联当前浅色/深色主题 |
-| 导出 PDF | 写临时 Markdown，调用 `pandoc --pdf-engine=typst`；缺少工具时只报错 |
+| 导出 PDF | 写临时 Markdown，转换器出完整 Typst 文档，插入版式覆盖后交 `typst compile`；缺转换器或 typst 时只报错 |
 | 打字机模式 | 选区变化时把光标行滚到视口上方约 42% 的排版模式 |
 | 标签页 | 同一窗口内的独立 Document；切换时交换 Document，保留各自撤销历史 |
 | 查找匹配 | `find` 模块按文本节点收集查询的 UTF-16 范围；查找条负责跳转与替换 |
@@ -37,12 +38,15 @@
 | 外部冲突 | 磁盘 mtime 变化且本地有未保存修改；状态栏提示并暂停自动保存 |
 | 中文加粗修复 | 把 `**（重点）**` 改成 `（**重点**）`，让 CommonMark 识别强调 |
 | 目录块 | `[toc]` 解析成 `toc` atom 节点；按当前标题生成可点击目录，保存时还原为 `[toc]` 段落 |
-| 导出 Word/ePub/LaTeX | 与 PDF 共用 pandoc；Word 为 docx，ePub 为 epub，LaTeX 为 tex |
+| 转换器 | 导出用的外部程序：优先 `weavon`，找不到时回退 `pandoc`；两者参数面一致 |
+| 排版模板 | PDF 的版心预设：阅读稿 / 打印稿 / 手稿；只覆盖页边距、字号、行距与段首缩进，语法高亮仍由转换器模板负责 |
+| 版式覆盖 | 插在转换器模板参数之后、正文之前的一段 Typst 代码，用于盖掉 A4 与页边距 |
+| 导出 Word/ePub/Typst | 与 PDF 共用转换器；Word 为 docx，ePub 为 epub，Typst 为 typ |
 | 数学节点 | `$...$` → `mathInline`，`$$...$$` → `mathBlock`；RaTeX 画成 canvas，保存时还原 TeX |
 | 表格命令 | 表格菜单通过命令表执行 addRowBefore/After、addColumnBefore/After、deleteRow/Column/Table、toggleHeaderRow |
 | 脚注引用/定义 | `[^id]` → `footnoteRef`，`[^id]: text` 摘出后追加为 `footnoteDef`；保存还原 |
 | 导入配色 | 读取 NSH 主题 JSON，经 `tokens_of` 校验后 `set_tokens`，原文存入 settings |
-| 打印预览 | 用 pandoc/typst 生成临时 PDF，再 `open_path` 交给系统查看器 |
+| 打印预览 | 用转换器 + typst 生成临时 PDF，再 `open_path` 交给系统查看器 |
 | 代码块复制 | 自定义 codeBlock NodeView 的复制按钮，把 node.text_content 写入剪贴板 |
 | 图片 lightbox | 自定义 image NodeView 点击后把 src 写入 lightbox 信号，全屏浮层显示 |
 | AI 复核块 | 文档内的 aiReview atom 节点，并排显示原文与 AI 建议；接受替换，拒绝恢复原文 |

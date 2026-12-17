@@ -10,7 +10,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **Images**: paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
 - **Code, diagrams, and math**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view; `[toc]` becomes a clickable outline; `$...$` and `$$...$$` render through RaTeX. Source mode edits fences and TeX source.
 - **Typography**: centered reading column, selectable font size and line height, light/dark/system appearance, focus mode that dims every block except the one being edited (`⌘⇧F` or the “Focus” toolbar button), typewriter mode that keeps the caret line around 42% from the top (`⌘⇧T` or the “Typewriter” button), and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
-- **Export and print**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and LaTeX; PDF uses `pandoc` + `typst` and keeps Chinese text intact; Print Preview makes a PDF and hands it to the system viewer.
+- **Export and print**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and Typst (`.typ`); the converter is `weavon` when present and `pandoc` otherwise. PDF has three layout templates (Reading / Print / Manuscript, switched from File → PDF layout template) that share A4, Songti body text, Menlo code and syntax highlighting; Print Preview uses the same template.
 - **Tabs**: several documents share one window; opening a file, `⌘T`, or the tab bar `+` adds a tab. Closing a tab saves documents that have a path. Each tab keeps its own undo history, scroll position and source mode; reopening the active file does not add a duplicate tab. Named tabs and the active tab are restored on the next launch; launching with a file argument opens only that file.
 - **Themes**: Warm Paper, Graphite, Celadon, Rosé Pine and Nord are built in; the View menu can import an NSH theme JSON.
 - **Insert and tables**: the Insert menu adds images, a 3×3 table, or a TOC; clicking a table’s row or column handle opens the built-in menu to add/delete, merge/split cells, toggle the header row, or delete the table.
@@ -20,7 +20,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **File safety**: checks disk mtime every 2 seconds. A clean document reloads when another tool changes it; unsaved edits get a notice and pause autosave. Saving checks the disk version first and refuses to overwrite a conflicting file; File → Reload discards local edits after confirmation.
 - **CJK detail**: Edit → Fix CJK emphasis rewrites `**（重点）**`, which CommonMark refuses, to `（**重点**）`.
 - **Status bar**: cursor line/column, words, characters, lines, and reading time.
-- **AI writing**: select text and use the right-click menu or the AI menu for rewrite, continue, translate, format or polish. Continue uses the text before the cursor as context. The result is shown in place as an “Original / AI suggestion” review block; Accept replaces the original and Reject undoes the insertion to restore the original formatting. The document is read-only while the review is open, and AI generation or review blocks tab switching, closing and reloading. Only OpenAI-compatible endpoints are supported; API keys live in the local `settings.json` with mode 0600, never in logs and never in the system keychain. AI settings are a separate window and never block opening the AI panel.
+- **AI writing**: select text and use the floating “AI writing” button, the AI menu, or the “Actions” menu in the AI panel for rewrite, continue, translate, format or polish. Continue uses the text before the cursor as context. The result is shown in place as an “Original / AI suggestion” review block; Accept replaces the original and Reject undoes the insertion to restore the original formatting. The document is read-only while the review is open, and AI generation or review blocks tab switching, closing and reloading. Only OpenAI-compatible endpoints are supported; API keys live in the local `settings.json` with mode 0600, never in logs and never in the system keychain. AI settings are a separate window and never block opening the AI panel.
 
 ## What this is not
 
@@ -30,7 +30,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 
 ## Build
 
-Rust 1.97 or newer. NSH is pinned to **0.8.0 stable**; nightly is not used.
+Rust 1.97 or newer. NSH is pinned to **0.10.0 stable**; nightly is not used.
 
 ```sh
 cd nsh
@@ -46,7 +46,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` is a Rust app on NSH 0.8.0. `cargo run` starts the macOS backend during development. The `nsh` 0.8.0 CLI is installed; `nsh check` and `nsh build` are verified. PDF/Word/ePub/LaTeX export needs `pandoc`, and PDF also needs `typst` (`brew install pandoc typst`); without them only the export action fails, editing is unaffected.
+`nsh/` is a Rust app on NSH 0.10.0. `cargo run` starts the macOS backend during development. The `nsh` CLI must be 0.10 or newer (`nsh upgrade`); `nsh check` and `nsh build` are verified. PDF/Word/ePub/Typst export needs `weavon` or `pandoc` (`brew install weavon`), and PDF also needs `typst` (`brew install typst`); without them only the export action fails, editing is unaffected.
 
 ```sh
 nsh package --target macos
@@ -59,7 +59,7 @@ nsh package --target macos
 3. Select text and press the floating “AI writing” button.
 4. Before the first AI request, open AI settings from the AI panel’s “Settings” button or the AI menu, and fill in provider, base URL, model, and API key.
 5. `⌘⇧1` opens the outline and `⌘⇧2` opens recent files; `⌘/` switches source mode.
-6. `⌘F` finds and replaces; `⌘P` opens recent files; `⌘T` opens a tab and `⌘W` closes it; the File menu exports HTML/PDF/Word/ePub/LaTeX.
+6. `⌘F` finds and replaces; `⌘P` opens recent files; `⌘T` opens a tab and `⌘W` closes it; the File menu exports HTML/PDF/Word/ePub/Typst.
 7. The View menu or the toolbar buttons switch focus mode and typewriter mode; the shortcuts are `⌘⇧F` and `⌘⇧T`.
 
 ## Design choices
@@ -79,7 +79,7 @@ nsh/
   src/ai.rs       OpenAI-compatible streaming client and prompts
   src/highlight.rs syntect code highlighting through RichEditor decorations
   src/mermaid.rs  Mermaid fence ↔ atom node, SVG rendering
-  src/export.rs   HTML export, pandoc/typst PDF export
+  src/export.rs   HTML export, PDF layout templates, weavon (pandoc fallback)/typst export
   src/find.rs     in-document matches with UTF-16 positions
   src/code_block.rs code block language label and copy button
   src/image_view.rs image presses and lightbox
@@ -95,7 +95,7 @@ docs/adr/         architecture decisions
 
 - macOS is verified: compile, unit tests, UI tests, and a real window launch.
 - Windows/Linux are kept buildable in direction but are not verified yet.
-- The native print dialog is not exposed by NSH, so printing goes through Print Preview; Mermaid, math, and footnotes are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/LaTeX typeset it through pandoc. Each tab keeps its own `Document` and history, so undo/redo, scroll position and source mode survive switching.
+- The native print dialog is not exposed by NSH, so printing goes through Print Preview; Mermaid, math, and footnotes are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/Typst typeset it through weavon or pandoc. Each tab keeps its own `Document` and history, so undo/redo, scroll position and source mode survive switching.
 
 ## License and credits
 
