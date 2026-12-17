@@ -8,7 +8,6 @@ mod ai_review;
 mod code_block;
 mod document;
 mod export;
-mod find;
 mod footnote;
 mod highlight;
 mod icons;
@@ -231,6 +230,7 @@ pub fn App() -> impl IntoElement {
     let find_query = signal(String::new());
     let find_replace = signal(String::new());
     let find_case = signal(false);
+    let find_regex = signal(false);
     let find_matches = signal(Vec::<(usize, usize)>::new());
     let find_active = signal(0usize);
     let external_conflict = signal(false);
@@ -1726,27 +1726,26 @@ pub fn App() -> impl IntoElement {
         });
     }
 
+    // 匹配与高亮都由 RichEditor 的 search 插件负责，这里只把条件写进
+    // 编辑器状态，再把结果读回查找条。
     let recompute_find: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         move || {
             if source_mode.get_untracked() {
                 return;
             }
-            let query = find_query.get_untracked();
-            let matches = if query.is_empty() {
-                Vec::new()
-            } else {
-                crate::find::matches(
-                    &doc.borrow().session.state(),
-                    &query,
+            let (matches, active) = {
+                let mut doc = doc.borrow_mut();
+                doc.set_search(
+                    &find_query.get_untracked(),
                     find_case.get_untracked(),
-                )
+                    find_regex.get_untracked(),
+                    &find_replace.get_untracked(),
+                );
+                doc.search_snapshot()
             };
-            let len = matches.len();
             find_matches.set(matches);
-            if find_active.get_untracked() >= len {
-                find_active.set(0);
-            }
+            find_active.set(active);
         }
     });
 
@@ -1764,31 +1763,30 @@ pub fn App() -> impl IntoElement {
                 }
                 return;
             }
-            let matches = find_matches.get_untracked();
-            if matches.is_empty() {
+            if find_matches.get_untracked().is_empty() {
                 return;
             }
-            let len = matches.len() as i64;
-            let current = find_active.get_untracked() as i64;
-            let next = ((current + delta) % len + len) % len;
-            find_active.set(next as usize);
-            let (from, to) = matches[next as usize];
-            let state = doc.borrow().session.state();
-            let mut tr = state.tr();
-            tr.set_selection(nsh_base::rich_editor::state::TextSelection::create(
-                state.doc(),
-                from,
-                Some(to),
-            ));
-            tr.scroll_into_view();
-            let _ = doc.borrow().session.dispatch(tr);
+            // delta 为 0 表示回到当前匹配（打开查找条、改条件后），
+            // 非 0 才真正前后跳，跳转命令由 search 插件实现。
+            if delta == 0 {
+                let index = find_active.get_untracked();
+                doc.borrow_mut().select_search_match(index);
+            } else {
+                let command = if delta < 0 { "findPrev" } else { "findNext" };
+                if let Err(error) = doc.borrow_mut().run_command(command) {
+                    message.set(Some(error));
+                    return;
+                }
+            }
+            let (matches, active) = doc.borrow().search_snapshot();
+            find_matches.set(matches);
+            find_active.set(active);
         }
     });
 
     let replace_current: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let recompute = recompute_find.clone();
-        let goto = goto_find.clone();
         move || {
             if source_mode.get_untracked() {
                 if let Some(api) = source_editor.api::<nsh_base::EditorApi>() {
@@ -1796,18 +1794,20 @@ pub fn App() -> impl IntoElement {
                 }
                 return;
             }
-            let matches = find_matches.get_untracked();
-            let index = find_active.get_untracked();
-            let Some(&(from, to)) = matches.get(index) else {
-                return;
-            };
+            let query = find_query.get_untracked();
             let text = find_replace.get_untracked();
-            let result = doc.borrow_mut().replace_plain(from, to, &text);
+            let result = {
+                let mut doc = doc.borrow_mut();
+                doc.set_search(
+                    &query,
+                    find_case.get_untracked(),
+                    find_regex.get_untracked(),
+                    &text,
+                );
+                doc.run_command("replaceNext")
+            };
             match result {
-                Ok(()) => {
-                    recompute();
-                    goto(0);
-                }
+                Ok(_) => recompute(),
                 Err(error) => message.set(Some(error)),
             }
         }
@@ -1823,15 +1823,22 @@ pub fn App() -> impl IntoElement {
                 }
                 return;
             }
-            let matches = find_matches.get_untracked();
+            let query = find_query.get_untracked();
             let text = find_replace.get_untracked();
-            for &(from, to) in matches.iter().rev() {
-                if let Err(error) = doc.borrow_mut().replace_plain(from, to, &text) {
-                    message.set(Some(error));
-                    break;
-                }
+            let result = {
+                let mut doc = doc.borrow_mut();
+                doc.set_search(
+                    &query,
+                    find_case.get_untracked(),
+                    find_regex.get_untracked(),
+                    &text,
+                );
+                doc.run_command("replaceAll")
+            };
+            match result {
+                Ok(_) => recompute(),
+                Err(error) => message.set(Some(error)),
             }
-            recompute();
         }
     });
 
@@ -1859,6 +1866,19 @@ pub fn App() -> impl IntoElement {
         move || {
             let next = !find_case.get_untracked();
             find_case.set(next);
+            find_active.set(0);
+            if !source_mode.get_untracked() {
+                recompute();
+            }
+            goto(0);
+        }
+    });
+
+    let toggle_find_regex: Rc<dyn Fn()> = Rc::new({
+        let recompute = recompute_find.clone();
+        let goto = goto_find.clone();
+        move || {
+            find_regex.set(!find_regex.get_untracked());
             find_active.set(0);
             if !source_mode.get_untracked() {
                 recompute();
@@ -2819,6 +2839,7 @@ pub fn App() -> impl IntoElement {
                             let replace_current = replace_current.clone();
                             let replace_all = replace_all.clone();
                             let toggle_case = toggle_find_case.clone();
+                            let toggle_regex = toggle_find_regex.clone();
                             let close = close_find.clone();
                             move || {
                                 if find_open.get() {
@@ -2826,6 +2847,7 @@ pub fn App() -> impl IntoElement {
                                         find_query,
                                         find_replace,
                                         find_case,
+                                        find_regex,
                                         find_matches,
                                         find_active,
                                         recompute.clone(),
@@ -2833,6 +2855,7 @@ pub fn App() -> impl IntoElement {
                                         replace_current.clone(),
                                         replace_all.clone(),
                                         toggle_case.clone(),
+                                        toggle_regex.clone(),
                                         close.clone(),
                                     )
                                     .into_element()
@@ -2905,6 +2928,8 @@ pub fn App() -> impl IntoElement {
                                                                         );
                                                                     search.case_sensitive =
                                                                         find_case.get();
+                                                                    search.regex =
+                                                                        find_regex.get();
                                                                     search
                                                                 })
                                                             })
@@ -4118,6 +4143,7 @@ fn find_bar(
     query: Signal<String>,
     replacement: Signal<String>,
     case: Signal<bool>,
+    regex: Signal<bool>,
     matches: Signal<Vec<(usize, usize)>>,
     active: Signal<usize>,
     recompute: Rc<dyn Fn()>,
@@ -4125,6 +4151,7 @@ fn find_bar(
     replace_current: Rc<dyn Fn()>,
     replace_all: Rc<dyn Fn()>,
     toggle_case: Rc<dyn Fn()>,
+    toggle_regex: Rc<dyn Fn()>,
     close: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let field = |value: Signal<String>, placeholder: &'static str| {
@@ -4176,6 +4203,10 @@ fn find_bar(
         .child(toggle_button("区分大小写", case, {
             let toggle_case = toggle_case.clone();
             move || toggle_case()
+        }))
+        .child(toggle_button("正则", regex, {
+            let toggle_regex = toggle_regex.clone();
+            move || toggle_regex()
         }))
         .child(bar_button("上一个", {
             let goto = goto.clone();

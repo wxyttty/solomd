@@ -41,3 +41,14 @@ fn replace_one_rewrites_only_the_current_match() {
     app.wait_for("1 / 1").unwrap();
     app.type_text("editor", "!").unwrap();
 }
+
+#[test]
+fn regex_search_counts_pattern_matches() {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<solomd::App>())).unwrap();
+    app.wait_for("未命名").unwrap();
+    app.type_text("editor", "a1 b22 c333").unwrap();
+    app.press("查找").unwrap();
+    app.press("正则").unwrap();
+    app.type_text("查找", "\\d+").unwrap();
+    app.wait_for("1 / 3").unwrap();
+}

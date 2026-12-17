@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use nsh_base::rich_editor::{
     commands::CommandRegistry,
-    extensions::{ExtensionManager, kit, markdown::markdown},
+    extensions::{
+        ExtensionManager, kit, markdown::markdown,
+        search::{self, SearchOptions, SearchQuery},
+    },
     formats::{DocFormat, MarkdownFormat},
     model::{Fragment, Schema, Slice},
     state::{EditorState, EditorStateConfig, Plugin, TextSelection},
@@ -110,7 +113,10 @@ impl Document {
         let schema = manager.schema().clone();
         let mut plugins = manager.plugins();
         plugins.push(crate::highlight::plugin());
-        let commands = manager.commands().clone();
+        plugins.push(search::search(SearchOptions::default()));
+        let mut commands = (**manager.commands()).clone();
+        search::register_commands(&mut commands);
+        let commands = Arc::new(commands);
         let mut doc = Self {
             path: None,
             dirty: false,
@@ -414,6 +420,49 @@ impl Document {
         }
         self.dirty = true;
         Ok(())
+    }
+
+    /// 把查找条件写进编辑器状态：查询、是否区分大小写、是否正则、替换词。
+    /// 匹配高亮由 search 插件按这些条件画。
+    pub fn set_search(&mut self, query: &str, case_sensitive: bool, regex: bool, replace: &str) {
+        let mut search_query = SearchQuery::new(query).replace(replace).literal(!regex);
+        if case_sensitive {
+            search_query = search_query.case_sensitive(true);
+        }
+        if regex {
+            search_query = search_query.regexp(true);
+        }
+        let state = self.session.state();
+        let mut tr = state.tr();
+        search::set_search_state(&mut tr, &search_query, None);
+        let _ = self.session.dispatch(tr);
+    }
+
+    /// 当前匹配范围与选中匹配的下标；查找条只读这两项。
+    pub fn search_snapshot(&self) -> (Vec<(usize, usize)>, usize) {
+        let state = self.session.state();
+        let matches: Vec<(usize, usize)> = search::get_search_state(&state)
+            .map(|s| s.matches.iter().map(|m| (m.from, m.to)).collect())
+            .unwrap_or_default();
+        let selection = state.selection();
+        let active = matches
+            .iter()
+            .position(|&(from, to)| from == selection.from() && to == selection.to())
+            .unwrap_or(0);
+        (matches, active)
+    }
+
+    /// 选中第 `index` 个匹配；打开查找条或改条件后停在原匹配上用。
+    pub fn select_search_match(&mut self, index: usize) {
+        let (matches, _) = self.search_snapshot();
+        let Some(&(from, to)) = matches.get(index) else {
+            return;
+        };
+        let state = self.session.state();
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), from, Some(to)));
+        tr.scroll_into_view();
+        let _ = self.session.dispatch(tr);
     }
 
     /// 运行命令注册表里的命令（表格编辑等）；返回是否生效。
