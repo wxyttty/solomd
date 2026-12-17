@@ -20,6 +20,16 @@ use nsh_base::rich_editor::{
     view::EditorSession,
 };
 
+/// 一次查找的条件：查询、大小写、正则、整词、替换词与可选范围。
+pub struct SearchSpec<'a> {
+    pub query: &'a str,
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub whole_word: bool,
+    pub replace: &'a str,
+    pub range: Option<(usize, usize)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DiskStamp {
     modified: std::time::SystemTime,
@@ -175,6 +185,23 @@ impl Document {
             self.disk_stamp = None;
         }
         Ok(())
+    }
+
+    /// 用崩溃恢复草稿替换当前内容并标记为未保存；磁盘文件还在时保留它的
+    /// 版本戳，后续保存仍能发现外部修改。
+    pub fn restore_draft(path: Option<PathBuf>, raw: String) -> Result<Self, String> {
+        let mut doc = Self::new();
+        let on_disk = path.as_deref().filter(|p| p.is_file());
+        if let Some(p) = on_disk
+            && doc.open_path(p).is_err()
+        {
+            doc.apply_text(None, raw)?;
+            doc.dirty = true;
+            return Ok(doc);
+        }
+        doc.apply_text(on_disk.map(Path::to_path_buf), raw)?;
+        doc.dirty = true;
+        Ok(doc)
     }
 
     /// 源码模式写回：整份源码（含 front matter）重新解析。
@@ -422,20 +449,32 @@ impl Document {
         Ok(())
     }
 
-    /// 把查找条件写进编辑器状态：查询、是否区分大小写、是否正则、替换词。
-    /// 匹配高亮由 search 插件按这些条件画。
-    pub fn set_search(&mut self, query: &str, case_sensitive: bool, regex: bool, replace: &str) {
-        let mut search_query = SearchQuery::new(query).replace(replace).literal(!regex);
-        if case_sensitive {
-            search_query = search_query.case_sensitive(true);
+    /// 把查找条件写进编辑器状态；匹配高亮由 search 插件按这些条件画。
+    /// 正则写错时清掉上一轮匹配并返回错误，交给查找条显示。
+    pub fn set_search(&mut self, spec: &SearchSpec) -> Option<String> {
+        let mut query = SearchQuery::new(spec.query)
+            .replace(spec.replace)
+            .literal(!spec.regex);
+        if spec.case_sensitive {
+            query = query.case_sensitive(true);
         }
-        if regex {
-            search_query = search_query.regexp(true);
+        if spec.regex {
+            query = query.regexp(true);
         }
+        if spec.whole_word {
+            query = query.whole_word(true);
+        }
+        let error = query.error();
+        let query = if error.is_some() {
+            SearchQuery::new("")
+        } else {
+            query
+        };
         let state = self.session.state();
         let mut tr = state.tr();
-        search::set_search_state(&mut tr, &search_query, None);
+        search::set_search_state(&mut tr, &query, spec.range);
         let _ = self.session.dispatch(tr);
+        error
     }
 
     /// 当前匹配范围与选中匹配的下标；查找条只读这两项。

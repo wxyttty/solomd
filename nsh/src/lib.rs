@@ -7,6 +7,7 @@ mod ai;
 mod ai_review;
 mod code_block;
 mod document;
+mod draft;
 mod export;
 mod footnote;
 mod highlight;
@@ -168,10 +169,42 @@ pub fn App() -> impl IntoElement {
     if slots.is_empty() {
         slots.push(None);
     }
-    let initial_doc = slots
-        .get_mut(active_index)
-        .and_then(Option::take)
-        .unwrap_or_else(Document::new);
+    // 崩溃恢复草稿：有草稿的标签用草稿内容变脏恢复，未命名草稿单独成标签。
+    let mut recovered = 0usize;
+    let mut untitled_draft: Option<Document> = None;
+    for draft in crate::draft::load() {
+        let target = draft
+            .path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let Ok(restored) = Document::restore_draft(target.clone(), draft.text) else {
+            continue;
+        };
+        match target {
+            Some(path) => {
+                if let Some(index) = startup_paths.iter().position(|p| p == &path) {
+                    slots[index] = Some(restored);
+                } else {
+                    startup_paths.push(path);
+                    slots.push(Some(restored));
+                }
+            }
+            None if untitled_draft.is_none() => untitled_draft = Some(restored),
+            None => {}
+        }
+        recovered += 1;
+    }
+    let initial_doc = if startup_paths.is_empty()
+        && let Some(draft) = untitled_draft.take()
+    {
+        draft
+    } else {
+        slots
+            .get_mut(active_index)
+            .and_then(Option::take)
+            .unwrap_or_else(Document::new)
+    };
     if initial.is_some()
         && initial_error.is_none()
         && let Some(path) = &initial
@@ -201,6 +234,11 @@ pub fn App() -> impl IntoElement {
     let scroll_offset = signal(0.0f32);
     let scroll_viewport = signal(680.0f32);
     let message = signal(initial_error);
+    if recovered > 0 {
+        message.set(Some(format!(
+            "已从崩溃草稿恢复 {recovered} 个标签；保存或关闭后草稿清除"
+        )));
+    }
     let export_running = signal(false);
     let revision = signal(0u64);
     let width = signal(settings.borrow().reading_width);
@@ -231,12 +269,18 @@ pub fn App() -> impl IntoElement {
     let find_replace = signal(String::new());
     let find_case = signal(false);
     let find_regex = signal(false);
+    let find_whole = signal(false);
+    // 选区范围：按下「选区」时从编辑器选区抓一次，正文一改就失效。
+    let find_scope = signal(None::<(usize, usize)>);
+    let find_scope_on = signal(false);
+    let find_error = signal(None::<String>);
     let find_matches = signal(Vec::<(usize, usize)>::new());
     let find_active = signal(0usize);
     let external_conflict = signal(false);
     let cursor_line = signal(1usize);
     let cursor_column = signal(1usize);
     let quick_open = signal(false);
+    let shortcuts_open = signal(false);
     let quick_query = signal(String::new());
     let quick_results = signal(Vec::<String>::new());
     let lightbox = signal(None::<String>);
@@ -274,6 +318,9 @@ pub fn App() -> impl IntoElement {
         .collect();
     if initial_tabs.is_empty() {
         initial_tabs.push(TabState::new(None, None));
+    }
+    if let Some(draft) = untitled_draft.take() {
+        initial_tabs.push(TabState::new(Some(draft), None));
     }
     let tabs = Rc::new(RefCell::new(initial_tabs));
     let active_tab = signal(active_index);
@@ -1734,16 +1781,20 @@ pub fn App() -> impl IntoElement {
             if source_mode.get_untracked() {
                 return;
             }
-            let (matches, active) = {
+            let (matches, active, error) = {
                 let mut doc = doc.borrow_mut();
-                doc.set_search(
-                    &find_query.get_untracked(),
-                    find_case.get_untracked(),
-                    find_regex.get_untracked(),
-                    &find_replace.get_untracked(),
-                );
-                doc.search_snapshot()
+                let error = doc.set_search(&document::SearchSpec {
+                    query: &find_query.get_untracked(),
+                    case_sensitive: find_case.get_untracked(),
+                    regex: find_regex.get_untracked(),
+                    whole_word: find_whole.get_untracked(),
+                    replace: &find_replace.get_untracked(),
+                    range: find_scope.get_untracked(),
+                });
+                let (matches, active) = doc.search_snapshot();
+                (matches, active, error)
             };
+            find_error.set(error);
             find_matches.set(matches);
             find_active.set(active);
         }
@@ -1798,12 +1849,14 @@ pub fn App() -> impl IntoElement {
             let text = find_replace.get_untracked();
             let result = {
                 let mut doc = doc.borrow_mut();
-                doc.set_search(
-                    &query,
-                    find_case.get_untracked(),
-                    find_regex.get_untracked(),
-                    &text,
-                );
+                doc.set_search(&document::SearchSpec {
+                    query: &query,
+                    case_sensitive: find_case.get_untracked(),
+                    regex: find_regex.get_untracked(),
+                    whole_word: find_whole.get_untracked(),
+                    replace: &text,
+                    range: find_scope.get_untracked(),
+                });
                 doc.run_command("replaceNext")
             };
             match result {
@@ -1827,12 +1880,14 @@ pub fn App() -> impl IntoElement {
             let text = find_replace.get_untracked();
             let result = {
                 let mut doc = doc.borrow_mut();
-                doc.set_search(
-                    &query,
-                    find_case.get_untracked(),
-                    find_regex.get_untracked(),
-                    &text,
-                );
+                doc.set_search(&document::SearchSpec {
+                    query: &query,
+                    case_sensitive: find_case.get_untracked(),
+                    regex: find_regex.get_untracked(),
+                    whole_word: find_whole.get_untracked(),
+                    replace: &text,
+                    range: find_scope.get_untracked(),
+                });
                 doc.run_command("replaceAll")
             };
             match result {
@@ -1887,6 +1942,50 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let toggle_find_whole: Rc<dyn Fn()> = Rc::new({
+        let recompute = recompute_find.clone();
+        let goto = goto_find.clone();
+        move || {
+            find_whole.set(!find_whole.get_untracked());
+            find_active.set(0);
+            if !source_mode.get_untracked() {
+                recompute();
+            }
+            goto(0);
+        }
+    });
+
+    // 选区范围只抓一次：正文一改，范围在 on_change 里清掉。
+    let toggle_find_scope: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let recompute = recompute_find.clone();
+        let goto = goto_find.clone();
+        move || {
+            if find_scope.get_untracked().is_some() {
+                find_scope.set(None);
+                find_scope_on.set(false);
+            } else {
+                if source_mode.get_untracked() {
+                    message.set(Some("选区范围只用于富文本模式".into()));
+                    return;
+                }
+                let state = doc.borrow().session.state();
+                if state.selection().empty() {
+                    message.set(Some("先选中一段文字，再按「选区」".into()));
+                    return;
+                }
+                let selection = state.selection();
+                find_scope.set(Some((selection.from(), selection.to())));
+                find_scope_on.set(true);
+            }
+            find_active.set(0);
+            if !source_mode.get_untracked() {
+                recompute();
+            }
+            goto(0);
+        }
+    });
+
     let close_find: Rc<dyn Fn()> = Rc::new(move || find_open.set(false));
 
     let recompute_quick: Rc<dyn Fn()> = Rc::new({
@@ -1912,6 +2011,9 @@ pub fn App() -> impl IntoElement {
     });
 
     let close_quick: Rc<dyn Fn()> = Rc::new(move || quick_open.set(false));
+    let toggle_shortcuts: Rc<dyn Fn()> = Rc::new(move || {
+        shortcuts_open.set(!shortcuts_open.get_untracked());
+    });
 
     // 文件菜单与快捷键。
     {
@@ -2108,6 +2210,12 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("快速打开")
                         .shortcut("mod+p")
                         .on_select(move || open_quick()),
+                    MenuItem::new("快捷键速查")
+                        .shortcut("mod+shift+/")
+                        .on_select({
+                            let toggle_shortcuts = toggle_shortcuts.clone();
+                            move || toggle_shortcuts()
+                        }),
                     MenuItem::new("源码模式")
                         .shortcut("mod+/")
                         .on_select(move || toggle_source()),
@@ -2272,12 +2380,18 @@ pub fn App() -> impl IntoElement {
         let toggle_source = toggle_source.clone();
         move |_| toggle_source()
     });
+    on_key("mod+shift+/", {
+        let toggle_shortcuts = toggle_shortcuts.clone();
+        move |_| toggle_shortcuts()
+    });
 
     on_key("escape", {
         let close_find = close_find.clone();
         move |_| {
             if lightbox.get_untracked().is_some() {
                 lightbox.set(None);
+            } else if shortcuts_open.get_untracked() {
+                shortcuts_open.set(false);
             } else if quick_open.get_untracked() {
                 quick_open.set(false);
             } else if ai_open.get_untracked() || ai_settings_open.get_untracked() {
@@ -2330,6 +2444,7 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let refresh = refresh.clone();
         set_interval(Duration::from_secs(2), move || {
+            crate::draft::checkpoint(&doc.borrow());
             let Some(path) = doc_path.get_untracked() else {
                 return;
             };
@@ -2430,6 +2545,11 @@ pub fn App() -> impl IntoElement {
                     }
                     refresh();
                     if find_open.get_untracked() {
+                        // 正文一改，之前选定的范围偏移就不再可靠；重新框选。
+                        if find_scope.get_untracked().is_some() {
+                            find_scope.set(None);
+                            find_scope_on.set(false);
+                        }
                         recompute_find();
                     }
                 });
@@ -2840,6 +2960,8 @@ pub fn App() -> impl IntoElement {
                             let replace_all = replace_all.clone();
                             let toggle_case = toggle_find_case.clone();
                             let toggle_regex = toggle_find_regex.clone();
+                            let toggle_whole = toggle_find_whole.clone();
+                            let toggle_scope = toggle_find_scope.clone();
                             let close = close_find.clone();
                             move || {
                                 if find_open.get() {
@@ -2848,6 +2970,9 @@ pub fn App() -> impl IntoElement {
                                         find_replace,
                                         find_case,
                                         find_regex,
+                                        find_whole,
+                                        find_scope_on,
+                                        find_error,
                                         find_matches,
                                         find_active,
                                         recompute.clone(),
@@ -2856,6 +2981,8 @@ pub fn App() -> impl IntoElement {
                                         replace_all.clone(),
                                         toggle_case.clone(),
                                         toggle_regex.clone(),
+                                        toggle_whole.clone(),
+                                        toggle_scope.clone(),
                                         close.clone(),
                                     )
                                     .into_element()
@@ -2930,6 +3057,12 @@ pub fn App() -> impl IntoElement {
                                                                         find_case.get();
                                                                     search.regex =
                                                                         find_regex.get();
+                                                                    search.whole_word =
+                                                                        find_whole.get();
+                                                                    search.in_selection =
+                                                                        find_scope
+                                                                            .get()
+                                                                            .is_some();
                                                                     search
                                                                 })
                                                             })
@@ -3591,6 +3724,27 @@ pub fn App() -> impl IntoElement {
                     .into_element()
             }
         }))
+
+        .child(dynamic({
+            move || {
+                if !shortcuts_open.get() {
+                    return view().into_element();
+                }
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .bg(move || theme().background.opacity(0.55))
+                    .flex_col()
+                    .items_center()
+                    .pt(px(70.0))
+                    .on_press(move || shortcuts_open.set(false))
+                    .child(shortcut_sheet())
+                    .into_element()
+            }
+        }))
         .child(dynamic({
             let recompute = recompute_quick.clone();
             let open_doc = open_doc.clone();
@@ -4144,6 +4298,9 @@ fn find_bar(
     replacement: Signal<String>,
     case: Signal<bool>,
     regex: Signal<bool>,
+    whole: Signal<bool>,
+    scope_on: Signal<bool>,
+    error: Signal<Option<String>>,
     matches: Signal<Vec<(usize, usize)>>,
     active: Signal<usize>,
     recompute: Rc<dyn Fn()>,
@@ -4152,6 +4309,8 @@ fn find_bar(
     replace_all: Rc<dyn Fn()>,
     toggle_case: Rc<dyn Fn()>,
     toggle_regex: Rc<dyn Fn()>,
+    toggle_whole: Rc<dyn Fn()>,
+    toggle_scope: Rc<dyn Fn()>,
     close: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let field = |value: Signal<String>, placeholder: &'static str| {
@@ -4174,6 +4333,9 @@ fn find_bar(
             })
     };
     let count = move || {
+        if error.get().is_some() {
+            return "正则无效".to_string();
+        }
         let total = matches.get().len();
         if total == 0 {
             "无匹配".to_string()
@@ -4181,6 +4343,7 @@ fn find_bar(
             format!("{} / {}", active.get().min(total - 1) + 1, total)
         }
     };
+
     view()
         .w_full()
         .px(px(14.0))
@@ -4207,6 +4370,14 @@ fn find_bar(
         .child(toggle_button("正则", regex, {
             let toggle_regex = toggle_regex.clone();
             move || toggle_regex()
+        }))
+        .child(toggle_button("整词", whole, {
+            let toggle_whole = toggle_whole.clone();
+            move || toggle_whole()
+        }))
+        .child(toggle_button("选区", scope_on, {
+            let toggle_scope = toggle_scope.clone();
+            move || toggle_scope()
         }))
         .child(bar_button("上一个", {
             let goto = goto.clone();
@@ -4515,6 +4686,117 @@ fn rail_glyph(label: &'static str, weight: FontWeight) -> impl IntoElement {
         .text_size(px(11.5))
         .font_weight(weight)
         .text_color(move || theme().foreground)
+}
+
+/// 快捷键速查：两栏列出全部常用快捷键。
+fn shortcut_sheet() -> impl IntoElement {
+    const GROUPS: &[(&str, &[(&str, &str)])] = &[
+        (
+            "文件",
+            &[
+                ("新建标签页", "⌘T"),
+                ("关闭标签页", "⌘W"),
+                ("打开…", "⌘O"),
+                ("保存", "⌘S"),
+                ("另存为…", "⇧⌘S"),
+                ("重新载入", "⇧⌘R"),
+            ],
+        ),
+        (
+            "编辑",
+            &[
+                ("撤销", "⌘Z"),
+                ("重做", "⇧⌘Z"),
+                ("粘贴为纯文本", "⇧⌘V"),
+                ("全选", "⌘A"),
+                ("修复中文加粗", "无"),
+            ],
+        ),
+        (
+            "查找与跳转",
+            &[
+                ("查找与替换", "⌘F"),
+                ("查找下一个", "⌘G"),
+                ("查找上一个", "⇧⌘G"),
+                ("快速打开", "⌘P"),
+                ("大纲", "⇧⌘1"),
+                ("最近文件", "⇧⌘2"),
+            ],
+        ),
+        (
+            "视图与排版",
+            &[
+                ("源码模式", "⌘/"),
+                ("专注模式", "⇧⌘F"),
+                ("打字机模式", "⇧⌘T"),
+                ("快捷键速查", "⇧⌘/"),
+            ],
+        ),
+    ];
+    let column = |start: usize| {
+        view().flex_col().gap(px(14.0)).children(
+            GROUPS
+                .iter()
+                .skip(start)
+                .take(2)
+                .map(|(title, rows)| {
+                    view()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            text(*title)
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .children(rows.iter().map(|(label, keys)| {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(24.0))
+                                .child(text(*label).text_size(px(12.0)))
+                                .child(
+                                    text(*keys)
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                        }))
+                }),
+        )
+    };
+    view()
+        .w(px(520.0))
+        .flex_col()
+        .gap(px(14.0))
+        .p(px(16.0))
+        .rounded(px(10.0))
+        .bg(move || theme().popover)
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .shadow_lg()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("快捷键")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    text("Esc 关闭")
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap(px(28.0))
+                .child(column(0))
+                .child(column(2)),
+        )
 }
 
 fn bar_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> impl IntoElement {
