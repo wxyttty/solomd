@@ -19,7 +19,7 @@ mod mermaid;
 pub mod settings;
 mod toc;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ use document::{Document, OutlineItem, Stats};
 use nsh_base::button;
 use nsh_base::editor::{EditorClasses, editor};
 use nsh_base::input;
-use nsh_base::rich_editor::extensions::history;
+use nsh_base::{MarkdownOptions, MenuButtonItem, TextViewClasses, menu_button, text_view};
 use nsh_base::rich_editor::view::{
     RichEditorChange, RichEditorClasses, RichEditorPastedFiles, RichEditorSelection,
     RichEditorTableMenu, rich_editor,
@@ -76,6 +76,8 @@ enum SidebarKind {
 struct TabState {
     /// 非活动标签持有自己的 Document；活动标签的 Document 在 App 的 `doc` 里。
     doc: Option<Document>,
+    /// 懒加载标签的路径：首次切换过去时才打开，启动不为每个会话标签解析 Markdown。
+    path: Option<PathBuf>,
     /// 切换标签时保留外层滚动位置。
     scroll: f32,
     /// 切换标签时保留源码模式。
@@ -83,9 +85,10 @@ struct TabState {
 }
 
 impl TabState {
-    fn new(doc: Option<Document>) -> Self {
+    fn new(doc: Option<Document>, path: Option<PathBuf>) -> Self {
         Self {
             doc,
+            path,
             scroll: 0.0,
             source: false,
         }
@@ -153,20 +156,23 @@ pub fn App() -> impl IntoElement {
             .min(startup_paths.len().saturating_sub(1))
     };
     let mut initial_error = None;
-    let mut loaded = Vec::new();
-    for path in startup_paths.drain(..) {
-        match Document::open(&path) {
-            Ok(doc) => loaded.push(doc),
+    // 只解析活动标签，其余标签在切换时打开：会话恢复的启动时间不随标签数线性增长。
+    let mut slots: Vec<Option<Document>> = startup_paths.iter().map(|_| None).collect();
+    let active_index = session_active.min(slots.len().saturating_sub(1));
+    if let Some(path) = startup_paths.get(active_index) {
+        match Document::open(path) {
+            Ok(doc) => slots[active_index] = Some(doc),
             Err(error) if initial.is_some() => initial_error = Some(error),
             Err(_) => {}
         }
     }
-    if loaded.is_empty() {
-        loaded.push(Document::new());
+    if slots.is_empty() {
+        slots.push(None);
     }
-    let active_index = session_active.min(loaded.len() - 1);
-    let mut slots: Vec<Option<Document>> = loaded.into_iter().map(Some).collect();
-    let initial_doc = slots[active_index].take().expect("active document");
+    let initial_doc = slots
+        .get_mut(active_index)
+        .and_then(Option::take)
+        .unwrap_or_else(Document::new);
     if initial.is_some()
         && initial_error.is_none()
         && let Some(path) = &initial
@@ -183,6 +189,8 @@ pub fn App() -> impl IntoElement {
     let dirty = signal(doc.borrow().dirty);
     let outline = signal(doc.borrow().outline());
     let stats = signal(doc.borrow().word_stats());
+    // 字数统计要扫全文：连续输入时合并成一次，避免每个按键都全量扫描。
+    let stats_token = Rc::new(Cell::new(0u64));
     let recent = signal(settings.borrow().recent.clone());
     // 启动页显示最近/大纲；打开有路径的文档后自动收起，仍可用「最近」按钮展开。
     let sidebar = signal(start_page);
@@ -233,6 +241,8 @@ pub fn App() -> impl IntoElement {
     let quick_results = signal(Vec::<String>::new());
     let lightbox = signal(None::<String>);
     crate::image_view::install(lightbox);
+    // PDF 排版模板：随设置持久化，导出与打印预览共用同一个值。
+    let template = signal(crate::export::Template::from_key(&settings.borrow().pdf_template));
     let ai_open = signal(false);
     let ai_settings_open = signal(false);
     let ai_state = signal(AiState::Idle);
@@ -257,9 +267,15 @@ pub fn App() -> impl IntoElement {
 
     let initial_tab_path = doc.borrow().path.clone();
     let initial_tab_dirty = doc.borrow().dirty;
-    let tabs = Rc::new(RefCell::new(
-        slots.into_iter().map(TabState::new).collect::<Vec<_>>(),
-    ));
+    let mut initial_tabs: Vec<TabState> = startup_paths
+        .drain(..)
+        .zip(slots)
+        .map(|(path, doc)| TabState::new(doc, Some(path)))
+        .collect();
+    if initial_tabs.is_empty() {
+        initial_tabs.push(TabState::new(None, None));
+    }
+    let tabs = Rc::new(RefCell::new(initial_tabs));
     let active_tab = signal(active_index);
     let tab_generation = signal(0u64);
     let initial_views = tabs
@@ -270,10 +286,10 @@ pub fn App() -> impl IntoElement {
             let (path, dirty) = if index == active_index {
                 (initial_tab_path.clone(), initial_tab_dirty)
             } else {
-                tab.doc
-                    .as_ref()
-                    .map(|doc| (doc.path.clone(), doc.dirty))
-                    .unwrap_or((None, false))
+                match &tab.doc {
+                    Some(doc) => (doc.path.clone(), doc.dirty),
+                    None => (tab.path.clone(), false),
+                }
             };
             TabView {
                 label: tab_label(path.as_deref()),
@@ -286,13 +302,28 @@ pub fn App() -> impl IntoElement {
     let refresh: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let update_heading = update_heading.clone();
+        let stats_token = stats_token.clone();
         move || {
-            let doc = doc.borrow();
-            doc_path.set(doc.path.clone());
-            dirty.set(doc.dirty);
-            outline.set(doc.outline());
-            stats.set(doc.word_stats());
-            update_heading();
+            {
+                let doc = doc.borrow();
+                doc_path.set(doc.path.clone());
+                dirty.set(doc.dirty);
+                // 大纲只服务侧栏；收起时不扫全文，切模式才不至于等一次遍历。
+                if sidebar.get_untracked() {
+                    outline.set(doc.outline());
+                }
+                update_heading();
+            }
+            let token = stats_token.get() + 1;
+            stats_token.set(token);
+            let doc = doc.clone();
+            let stats_token = stats_token.clone();
+            set_timeout(Duration::from_millis(200), move || {
+                if stats_token.get() != token {
+                    return;
+                }
+                stats.set(doc.borrow().word_stats());
+            });
         }
     });
 
@@ -311,10 +342,10 @@ pub fn App() -> impl IntoElement {
                     let (path, dirty) = if index == active {
                         (current.path.clone(), current.dirty)
                     } else {
-                        tab.doc
-                            .as_ref()
-                            .map(|doc| (doc.path.clone(), doc.dirty))
-                            .unwrap_or((None, false))
+                        match &tab.doc {
+                            Some(doc) => (doc.path.clone(), doc.dirty),
+                            None => (tab.path.clone(), false),
+                        }
                     };
                     TabView {
                         label: tab_label(path.as_deref()),
@@ -330,7 +361,10 @@ pub fn App() -> impl IntoElement {
                     let path = if index == active {
                         current.path.clone()
                     } else {
-                        tab.doc.as_ref().and_then(|doc| doc.path.clone())
+                        tab.doc
+                            .as_ref()
+                            .and_then(|doc| doc.path.clone())
+                            .or_else(|| tab.path.clone())
                     };
                     if let Some(path) = path {
                         if index == active {
@@ -375,8 +409,20 @@ pub fn App() -> impl IntoElement {
                 let Some(tab) = list.get_mut(index) else {
                     return;
                 };
-                let Some(target) = tab.doc.take() else {
-                    return;
+                let target = match tab.doc.take() {
+                    Some(doc) => doc,
+                    None => {
+                        let Some(path) = tab.path.clone() else {
+                            return;
+                        };
+                        match Document::open(&path) {
+                            Ok(doc) => doc,
+                            Err(error) => {
+                                message.set(Some(error));
+                                return;
+                            }
+                        }
+                    }
                 };
                 (target, tab.scroll, tab.source)
             };
@@ -459,7 +505,7 @@ pub fn App() -> impl IntoElement {
             let mut next_source = false;
             if tabs.borrow().is_empty() {
                 *doc.borrow_mut() = Document::new();
-                tabs.borrow_mut().push(TabState::new(None));
+                tabs.borrow_mut().push(TabState::new(None, None));
                 active_tab.set(0);
                 sidebar.set(true);
             } else {
@@ -467,11 +513,15 @@ pub fn App() -> impl IntoElement {
                 let (target, scroll, source) = {
                     let mut list = tabs.borrow_mut();
                     let tab = list.get_mut(next).expect("inactive tab");
-                    (
-                        tab.doc.take().expect("inactive tab document"),
-                        tab.scroll,
-                        tab.source,
-                    )
+                    let target = match tab.doc.take() {
+                        Some(doc) => doc,
+                        None => tab
+                            .path
+                            .as_deref()
+                            .and_then(|path| Document::open(path).ok())
+                            .unwrap_or_else(Document::new),
+                    };
+                    (target, tab.scroll, tab.source)
                 };
                 *doc.borrow_mut() = target;
                 active_tab.set(next);
@@ -521,10 +571,9 @@ pub fn App() -> impl IntoElement {
             let Some(tab) = list.get_mut(index) else {
                 return;
             };
-            let Some(doc) = tab.doc.as_mut() else {
-                return;
-            };
-            if doc.dirty {
+            if let Some(doc) = tab.doc.as_mut()
+                && doc.dirty
+            {
                 if doc.path.is_none() {
                     message.set(Some("未命名标签页还有未保存内容，请先保存".into()));
                     return;
@@ -571,6 +620,7 @@ pub fn App() -> impl IntoElement {
                 tab.doc
                     .as_ref()
                     .and_then(|doc| doc.path.as_deref())
+                    .or(tab.path.as_deref())
                     .is_some_and(|open| same_file(open, &path))
             }) {
                 switch_tab(index);
@@ -609,7 +659,8 @@ pub fn App() -> impl IntoElement {
                 return;
             }
             let index = tabs.borrow().len();
-            tabs.borrow_mut().push(TabState::new(Some(opened)));
+            tabs.borrow_mut()
+                .push(TabState::new(Some(opened), Some(path.clone())));
             refresh_tab_views();
             settings.borrow_mut().touch_recent(&path);
             settings.borrow().save();
@@ -812,6 +863,7 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    // PDF 用哪个模板排版由菜单里的「排版模板」决定，导出与打印预览共用。
     let export_pdf: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         move || {
@@ -837,18 +889,18 @@ pub fn App() -> impl IntoElement {
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().to_string())
                 .unwrap_or_else(|| "未命名".into());
+            let chosen = template.get();
             let picked = pick_save_path(
                 SaveDialog::new()
                     .file_name(format!("{stem}.pdf"))
                     .filter(FileFilter::new("PDF", ["pdf"])),
             );
-            let message = message;
             spawn(async move {
                 let Ok(Some(path)) = picked.await else {
                     return;
                 };
                 export_running.set(true);
-                message.set(Some("正在导出 PDF…".into()));
+                message.set(Some(format!("正在按「{}」排版…", chosen.label())));
                 let target = path.clone();
                 let result = nsh_core::element::blocking(move || {
                     let dir = source_path.parent().unwrap_or_else(|| Path::new("."));
@@ -856,7 +908,7 @@ pub fn App() -> impl IntoElement {
                     if let Err(error) = std::fs::write(&temp, markdown) {
                         return Err(format!("写入临时文件失败：{error}"));
                     }
-                    let result = crate::export::export_pdf(&temp, &target);
+                    let result = crate::export::export_pdf_with(&temp, &target, chosen);
                     let _ = std::fs::remove_file(&temp);
                     result
                 })
@@ -872,18 +924,18 @@ pub fn App() -> impl IntoElement {
         }
     });
 
-    let export_docx = pandoc_export(doc.clone(), message, export_running, "docx", "docx", "Word");
-    let export_epub = pandoc_export(doc.clone(), message, export_running, "epub", "epub", "ePub");
-    let export_latex = pandoc_export(
+    let export_docx = file_export(doc.clone(), message, export_running, "docx", "docx", "Word");
+    let export_epub = file_export(doc.clone(), message, export_running, "epub", "epub", "ePub");
+    let export_typst = file_export(
         doc.clone(),
         message,
         export_running,
-        "latex",
-        "tex",
-        "LaTeX",
+        "typst",
+        "typ",
+        "Typst",
     );
 
-    let print_preview = print_preview(doc.clone(), message, export_running);
+    let print_preview = print_preview(doc.clone(), message, export_running, template);
 
     let save: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
@@ -978,7 +1030,8 @@ pub fn App() -> impl IntoElement {
             }
             store_active();
             let index = tabs.borrow().len();
-            tabs.borrow_mut().push(TabState::new(Some(Document::new())));
+            tabs.borrow_mut()
+                .push(TabState::new(Some(Document::new()), None));
             refresh_tab_views();
             load_tab(index);
         }
@@ -991,7 +1044,7 @@ pub fn App() -> impl IntoElement {
             let doc = doc.clone();
             let refresh = refresh.clone();
             spawn(async move {
-                let text = clipboard_string().await;
+                let text = clipboard_text().await;
                 if text.is_empty() {
                     return;
                 }
@@ -1159,12 +1212,18 @@ pub fn App() -> impl IntoElement {
 
     let toggle_sidebar: Rc<dyn Fn(SidebarKind)> = Rc::new({
         let settings = settings.clone();
+        let doc = doc.clone();
         move |kind| {
             let next = !(sidebar.get() && sidebar_kind.get() == kind);
             sidebar.set(next);
             sidebar_kind.set(kind);
             settings.borrow_mut().show_sidebar = next;
             settings.borrow().save();
+            // refresh 只在侧栏打开时算大纲；打开侧栏这一下必须补算，
+            // 否则看到的是上次编辑留下的大纲。
+            if next {
+                outline.set(doc.borrow().outline());
+            }
         }
     });
 
@@ -1206,6 +1265,15 @@ pub fn App() -> impl IntoElement {
         move |value: f32| {
             line_height.set(value);
             settings.borrow_mut().line_height = value;
+            settings.borrow().save();
+        }
+    });
+
+    let set_template: Rc<dyn Fn(crate::export::Template)> = Rc::new({
+        let settings = settings.clone();
+        move |value: crate::export::Template| {
+            template.set(value);
+            settings.borrow_mut().pdf_template = value.key().to_string();
             settings.borrow().save();
         }
     });
@@ -1522,7 +1590,7 @@ pub fn App() -> impl IntoElement {
             let text = ai_result.get();
             if !text.is_empty() {
                 spawn(async move {
-                    let _ = set_clipboard(text).await;
+                    let _ = set_clipboard_text(text).await;
                 });
             }
         }
@@ -1576,15 +1644,13 @@ pub fn App() -> impl IntoElement {
     let undo: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         move || {
-            let command = nsh_base::rich_editor::commands::command(history::undo);
-            doc.borrow().session.run(&command);
+            doc.borrow_mut().undo();
         }
     });
     let redo: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         move || {
-            let command = nsh_base::rich_editor::commands::command(history::redo);
-            doc.borrow().session.run(&command);
+            doc.borrow_mut().redo();
         }
     });
     let select_all: Rc<dyn Fn()> = Rc::new({
@@ -1836,7 +1902,7 @@ pub fn App() -> impl IntoElement {
         let export_pdf = export_pdf.clone();
         let export_docx = export_docx.clone();
         let export_epub = export_epub.clone();
-        let export_latex = export_latex.clone();
+        let export_typst = export_typst.clone();
         let print_preview = print_preview.clone();
         let new_doc = new_doc.clone();
         let close_active_tab = close_active_tab.clone();
@@ -1850,6 +1916,7 @@ pub fn App() -> impl IntoElement {
         let set_width = set_width.clone();
         let set_font_size = set_font_size.clone();
         let set_line_height = set_line_height.clone();
+        let set_template = set_template.clone();
         let set_theme = set_theme.clone();
         let import_theme = import_theme.clone();
         let toggle_focus = toggle_focus.clone();
@@ -1901,9 +1968,32 @@ pub fn App() -> impl IntoElement {
                     MenuItem::separator(),
                     MenuItem::new("导出 HTML…").on_select(move || export_html()),
                     MenuItem::new("导出 PDF…").on_select(move || export_pdf()),
+                    MenuItem::submenu(
+                        "PDF 排版模板",
+                        vec![
+                            MenuItem::new(format!("阅读稿 · {}", crate::export::Template::Reading.detail()))
+                                .checked(template.get() == crate::export::Template::Reading)
+                                .on_select({
+                                    let set_template = set_template.clone();
+                                    move || set_template(crate::export::Template::Reading)
+                                }),
+                            MenuItem::new(format!("打印稿 · {}", crate::export::Template::Print.detail()))
+                                .checked(template.get() == crate::export::Template::Print)
+                                .on_select({
+                                    let set_template = set_template.clone();
+                                    move || set_template(crate::export::Template::Print)
+                                }),
+                            MenuItem::new(format!("手稿 · {}", crate::export::Template::Manuscript.detail()))
+                                .checked(template.get() == crate::export::Template::Manuscript)
+                                .on_select({
+                                    let set_template = set_template.clone();
+                                    move || set_template(crate::export::Template::Manuscript)
+                                }),
+                        ],
+                    ),
                     MenuItem::new("导出 Word…").on_select(move || export_docx()),
                     MenuItem::new("导出 ePub…").on_select(move || export_epub()),
-                    MenuItem::new("导出 LaTeX…").on_select(move || export_latex()),
+                    MenuItem::new("导出 Typst…").on_select(move || export_typst()),
                     MenuItem::new("打印预览…").on_select(move || print_preview()),
                     MenuItem::separator(),
                     MenuItem::role(MenuRole::Quit),
@@ -2300,8 +2390,10 @@ pub fn App() -> impl IntoElement {
         let refresh = refresh.clone();
         let recompute_find = recompute_find.clone();
         move |_: &RichEditorChange| {
-            doc.borrow_mut().dirty = true;
-            dirty.set(true);
+            // 撤销/重做也走这里。是否脏要按磁盘内容比对，无条件置脏
+            // 会让撤销回已保存状态后仍显示未保存标记。
+            doc.borrow_mut().refresh_dirty();
+            dirty.set(doc.borrow().dirty);
             revision.update(|r| *r += 1);
             let seq = revision.get_untracked();
             {
@@ -2382,31 +2474,6 @@ pub fn App() -> impl IntoElement {
         .size_full()
         .relative()
         .flex_col()
-        .on_context_menu({
-            let start = start_ai.clone();
-            let open_settings = open_ai_settings.clone();
-            move |event: &nsh_core::ContextMenuEvent| {
-                let mut items = Vec::new();
-                for action in Action::ALL {
-                    let start = start.clone();
-                    items.push(
-                        MenuItem::new(format!("AI · {}", action.label()))
-                            .on_select(move || start(action)),
-                    );
-                }
-                items.push(MenuItem::separator());
-                items.push(MenuItem::role(MenuRole::Cut));
-                items.push(MenuItem::role(MenuRole::Copy));
-                items.push(MenuItem::role(MenuRole::Paste));
-                items.push(MenuItem::role(MenuRole::SelectAll));
-                items.push(MenuItem::separator());
-                let open_settings = open_settings.clone();
-                items.push(
-                    MenuItem::new("AI 设置…").on_select(move || open_settings()),
-                );
-                std::mem::drop(popup_menu_at(items, event.page_position));
-            }
-        })
         .on_file_drop({
             let open_doc = open_doc.clone();
             move |event: &FileDropEvent| {
@@ -2783,8 +2850,19 @@ pub fn App() -> impl IntoElement {
                                     scroll_viewport.set(event.size.height.0);
                                 })
                                 .child(
-                                    view().w_full().items_center().child(
-                                        view().w_full().max_w(move || px(width.get())).child(
+                                    // 撑满滚动视口：否则内容比视口短时，居中容器只按内容
+                                    // 高度排，下面的空白就露出了外层背景。
+                                    view()
+                                        .w_full()
+                                        .items_center()
+                                        .child(
+                                        // 阅读宽度是上限：窗口再宽也不再拉长正文行，
+                                        // 但窄窗口下必须跟着窗口收窄。
+                                        view()
+                                            .w_full()
+                                            .h_full()
+                                            .max_w(move || px(width.get()))
+                                            .child(
                                             dynamic({
                                                 let on_change = on_change.clone();
                                                 let on_source_change = on_source_change.clone();
@@ -2806,8 +2884,12 @@ pub fn App() -> impl IntoElement {
                                                             .language("markdown")
                                                             .line_numbers(false)
                                                             .soft_wrap(true)
+                                                            .bg(move || theme().background)
                                                             .font_size(px(15.0))
                                                             .line_height(px(24.0))
+                                                            // 固定高度：Editor 必须拿到明确高度，h_full /
+                                                            // flex_1 会让它的查找联动失效。窗口更高时
+                                                            // 下方由每行的背景色补上，不露窗口底色。
                                                             .h(px(680.0))
                                                             .test_id("source-editor")
                                                             .auto_focus(true)
@@ -3153,6 +3235,7 @@ pub fn App() -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
+                            .child(ai_actions_button(start.clone()))
                             .child(bar_button("设置", {
                                 let open_settings = open_settings.clone();
                                 move || open_settings()
@@ -3206,6 +3289,8 @@ pub fn App() -> impl IntoElement {
                         )
                 });
 
+                // 预览按 Markdown 渲染：AI 输出里的标题、列表和代码围栏
+                // 与正文同样排版，流式追加时只重排末尾变化的块。
                 let preview = view()
                     .w_full()
                     .min_h(px(96.0))
@@ -3214,23 +3299,29 @@ pub fn App() -> impl IntoElement {
                     .border(px(1.0))
                     .border_color(move || theme().border)
                     .bg(move || theme().muted)
-                    .child(scroll().max_h(px(240.0)).child(
-                        text(move || {
-                            let result = ai_result.get();
-                            if result.is_empty() {
-                                if ai_state.get() == AiState::Running {
-                                    "生成中…".to_string()
-                                } else {
-                                    "选中文字后选择动作；续写会把光标前的内容作为上下文。".to_string()
-                                }
+                    .child(scroll().max_h(px(240.0)).child(dynamic(move || {
+                        if ai_result.get().is_empty() {
+                            let placeholder = if ai_state.get() == AiState::Running {
+                                "生成中…"
                             } else {
-                                result
-                            }
-                        })
-                        .text_size(px(14.0))
-                        .line_height(px(23.0))
-                        .text_color(move || theme().foreground),
-                    ));
+                                "选中文字后选择动作；续写会把光标前的内容作为上下文。"
+                            };
+                            return text(placeholder)
+                                .text_size(px(14.0))
+                                .line_height(px(23.0))
+                                .text_color(move || theme().foreground)
+                                .into_element();
+                        }
+                        let mut classes = TextViewClasses::default();
+                        classes.root = Some("text-[14px] leading-[23px]".into());
+                        let mut options = MarkdownOptions::default();
+                        options.streaming = true;
+                        text_view()
+                            .markdown(move || Some(SharedString::from(ai_result.get())))
+                            .options(options)
+                            .classes(classes)
+                            .into_element()
+                    })));
 
                 // 空闲时没有可执行动作，底部那行就不出现，免得只剩一个按钮悬在半空。
                 let footer = view()
@@ -3878,7 +3969,7 @@ fn apply_theme(name: &str) -> bool {
     }
 }
 
-fn pandoc_export(
+fn file_export(
     doc: Rc<RefCell<Document>>,
     message: Signal<Option<String>>,
     export_running: Signal<bool>,
@@ -3960,6 +4051,7 @@ fn print_preview(
     doc: Rc<RefCell<Document>>,
     message: Signal<Option<String>>,
     export_running: Signal<bool>,
+    template: Signal<crate::export::Template>,
 ) -> Rc<dyn Fn()> {
     Rc::new(move || {
         if export_running.get() {
@@ -3981,8 +4073,9 @@ fn print_preview(
             return;
         };
         spawn(async move {
+            let chosen = template.get();
             export_running.set(true);
-            message.set(Some("正在生成打印预览…".into()));
+            message.set(Some(format!("正在按「{}」生成打印预览…", chosen.label())));
             let result = nsh_core::element::blocking(move || {
                 let dir = source_path.parent().unwrap_or_else(|| Path::new("."));
                 let temp_md = dir.join(format!(".solomd-print-{}.md", std::process::id()));
@@ -3991,7 +4084,7 @@ fn print_preview(
                 if let Err(error) = std::fs::write(&temp_md, markdown) {
                     return Err(format!("写入临时文件失败：{error}"));
                 }
-                let result = crate::export::export_pdf(&temp_md, &temp_pdf);
+                let result = crate::export::export_pdf_with(&temp_md, &temp_pdf, chosen);
                 let _ = std::fs::remove_file(&temp_md);
                 result.map(|()| temp_pdf)
             })
@@ -4441,6 +4534,34 @@ fn toggle_button(
                     theme().muted_foreground
                 }
             })),
+    )
+}
+
+/// AI 面板标题栏的动作菜单：五项写作动作放在这里，取代原先根视图的
+/// 右键菜单，让编辑器的右键回到 NSH 自带的剪贴板菜单。
+fn ai_actions_button(start: Rc<dyn Fn(Action)>) -> impl IntoElement {
+    let items: Vec<MenuButtonItem> = Action::ALL
+        .into_iter()
+        .map(|action| MenuButtonItem::new(action.label(), action.label()))
+        .collect();
+    view().window_drag(false).child(
+        menu_button()
+            .items(items)
+            .accessibility_label("AI 动作")
+            .on_select(move |id: &SharedString| {
+                let Some(action) = Action::ALL
+                    .into_iter()
+                    .find(|action| action.label() == id.as_ref())
+                else {
+                    return;
+                };
+                start(action);
+            })
+            .child(
+                text("动作")
+                    .text_size(px(12.0))
+                    .text_color(move || theme().foreground),
+            ),
     )
 }
 

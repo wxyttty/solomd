@@ -3,7 +3,8 @@
 //! RichEditor 的代码块是普通文本节点，不能挂 NodeView；这里在文档变化时扫一遍
 //! 代码块，把 token 颜色变成 inline decoration 的 Tailwind 类。
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use nsh_base::rich_editor::{
@@ -47,6 +48,18 @@ pub fn decorations_for(state: &EditorState, dark: bool) -> Vec<Decoration> {
     out
 }
 
+/// 一个 token 的颜色类，相对代码块内容起点的 UTF-16 偏移。
+type Token = (usize, usize, BTreeMap<String, Value>);
+
+thread_local! {
+    /// 按内容缓存高亮结果：编辑正文时不必重新解析没变的代码块。
+    static BLOCK_CACHE: RefCell<HashMap<(String, String, bool), Arc<Vec<Token>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 缓存上限：超出的代码块不再缓存，避免大文档无限累积。
+const CACHE_LIMIT: usize = 64;
+
 fn highlight_block(node: &Node, pos: usize, dark: bool, out: &mut Vec<Decoration>) {
     let language = node
         .attrs()
@@ -57,16 +70,47 @@ fn highlight_block(node: &Node, pos: usize, dark: bool, out: &mut Vec<Decoration
         return;
     }
     let syntax_set = syntax_set();
-    let Some(syntax) = syntax_set.find_syntax_by_token(language) else {
+    if syntax_set.find_syntax_by_token(language).is_none() {
         return;
-    };
-    let theme = theme(dark);
+    }
     let text = node.text_content();
     if text.is_empty() {
         return;
     }
+    let key = (language.to_string(), text.clone(), dark);
+    let cached = BLOCK_CACHE.with_borrow(|cache| cache.get(&key).cloned());
+    let tokens = match cached {
+        Some(tokens) => tokens,
+        None => {
+            let tokens = Arc::new(highlight_tokens(language, &text, dark, syntax_set));
+            BLOCK_CACHE.with_borrow_mut(|cache| {
+                if cache.len() >= CACHE_LIMIT {
+                    cache.clear();
+                }
+                cache.insert(key, tokens.clone());
+            });
+            tokens
+        }
+    };
+    let base = pos + 1;
+    for (from, to, attrs) in tokens.iter() {
+        out.push(Decoration::inline(base + from, base + to, attrs.clone()));
+    }
+}
+
+fn highlight_tokens(
+    language: &str,
+    text: &str,
+    dark: bool,
+    syntax_set: &SyntaxSet,
+) -> Vec<Token> {
+    let Some(syntax) = syntax_set.find_syntax_by_token(language) else {
+        return Vec::new();
+    };
+    let theme = theme(dark);
     let mut highlighter = HighlightLines::new(syntax, theme);
-    let mut offset = pos + 1;
+    let mut tokens = Vec::new();
+    let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
         let Ok(ranges) = highlighter.highlight_line(line, syntax_set) else {
             offset += line.encode_utf16().count();
@@ -81,16 +125,13 @@ fn highlight_block(node: &Node, pos: usize, dark: bool, out: &mut Vec<Decoration
             if let Some(class) = class_for(style) {
                 let mut attrs = BTreeMap::new();
                 attrs.insert("class".into(), Value::String(class));
-                out.push(Decoration::inline(
-                    offset + column,
-                    offset + column + len,
-                    attrs,
-                ));
+                tokens.push((offset + column, offset + column + len, attrs));
             }
             column += len;
         }
         offset += line.encode_utf16().count();
     }
+    tokens
 }
 
 fn class_for(style: Style) -> Option<String> {

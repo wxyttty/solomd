@@ -75,7 +75,7 @@ fn copy_button(node: ReadSignal<Node>) -> impl IntoElement {
         .on_press(move || {
             let code = node.get_untracked().text_content();
             spawn(async move {
-                let _ = nsh_core::element::set_clipboard(code).await;
+                let _ = nsh_core::element::set_clipboard_text(code).await;
             });
         })
         .child(

@@ -36,6 +36,9 @@ pub fn node_views() -> NodeViews {
 
 struct MermaidView;
 
+/// 渲染缓存上限：长时间编辑多个图表时内存不随图表数量无界增长。
+const CACHE_LIMIT: usize = 24;
+
 fn render_svg(source: &str) -> Result<String, String> {
     static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -48,6 +51,9 @@ fn render_svg(source: &str) -> Result<String, String> {
     }
     let svg = mermaid_rs_renderer::render(source).map_err(|error| error.to_string())?;
     if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
         cache.insert(source.to_string(), svg.clone());
     }
     Ok(svg)
@@ -91,9 +97,16 @@ pub fn from_markdown(schema: &Schema, body: &str) -> Result<Node, String> {
         .parse(schema, body)
         .map_err(|e| format!("Markdown 解析失败：{e}"))?;
     let mut json = doc.to_json();
-    rewrite_blocks(&mut json, true);
-    crate::toc::rewrite_blocks(&mut json, true);
-    crate::math_nodes::rewrite_blocks(&mut json, true);
+    // 普通文档不含图表、目录或公式时跳过整树遍历：打开大文件快。
+    if body.contains("mermaid") {
+        rewrite_blocks(&mut json, true);
+    }
+    if body.contains("[toc]") {
+        crate::toc::rewrite_blocks(&mut json, true);
+    }
+    if body.contains('$') {
+        crate::math_nodes::rewrite_blocks(&mut json, true);
+    }
     schema
         .node_from_json(&json)
         .map_err(|e| format!("文档结构转换失败：{e}"))

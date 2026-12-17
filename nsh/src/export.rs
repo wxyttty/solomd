@@ -1,4 +1,4 @@
-//! 导出：Markdown → 带主题的独立 HTML；HTML → PDF（pandoc + typst）。
+//! 导出：Markdown → 带主题的独立 HTML；PDF/Word/ePub/Typst 交给 weavon 或 pandoc。
 //!
 //! 导出读的是磁盘上的 Markdown（含未保存编辑时由调用方先写临时文件），
 //! 因此导出结果与文件内容一致，不依赖编辑器内部结构。
@@ -182,18 +182,69 @@ fn mime_for_extension(extension: &str) -> &'static str {
     }
 }
 
-/// 找 pandoc；没有时返回 `None`。
-pub fn pandoc_path() -> Option<PathBuf> {
-    for candidate in [
-        "/opt/homebrew/bin/pandoc",
-        "/usr/local/bin/pandoc",
-        "/usr/bin/pandoc",
-    ] {
-        if Path::new(candidate).is_file() {
-            return Some(PathBuf::from(candidate));
+/// 转换器：weavon 优先，缺省回退 pandoc。
+///
+/// weavon 0.3 自称 pandoc 3.14 的替代品，参数面兼容；差异在 PDF：
+/// 不指定引擎时用内置引擎，缺中文字体时把汉字画成 `?`，只有
+/// `--pdf-engine=typst` 才走 typst 的原生字体回退。
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Converter {
+    Weavon(PathBuf),
+    Pandoc(PathBuf),
+}
+
+impl Converter {
+    fn program(&self) -> &Path {
+        match self {
+            Converter::Weavon(path) | Converter::Pandoc(path) => path,
         }
     }
-    which("pandoc")
+
+    fn name(&self) -> &'static str {
+        match self {
+            Converter::Weavon(_) => "weavon",
+            Converter::Pandoc(_) => "pandoc",
+        }
+    }
+}
+
+fn converter() -> Option<Converter> {
+    locate("weavon")
+        .map(Converter::Weavon)
+        .or_else(|| locate("pandoc").map(Converter::Pandoc))
+}
+
+/// 先在 Homebrew 的固定位置找，再沿 PATH 找。
+fn locate(name: &str) -> Option<PathBuf> {
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    which(name)
+}
+
+/// 转换器的工作目录：导出目标所在的目录。
+///
+/// 转换器在自己的当前目录里写临时文件。Finder 启动的 app，进程 cwd 是
+/// 只读的 `/`，PDF 转换会以 `/: Read-only file system` 失败；目标目录
+/// 必然可写，切过去就没有这个问题。
+fn work_dir_for(target_path: &Path) -> PathBuf {
+    target_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// `--pdf-engine` 的参数值，用绝对路径。
+///
+/// 从 Finder 启动的 app 只继承 launchd 的精简 PATH，里面没有 Homebrew
+/// 目录；转换器按名字找不到 typst，会把它当成没装。
+fn pdf_engine_arg() -> Option<String> {
+    let typst = locate("typst")?;
+    Some(format!("--pdf-engine={}", typst.display()))
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -203,21 +254,27 @@ fn which(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Markdown 文件 → 目标格式。PDF 优先 pandoc + typst（中文已验证），
-/// docx / epub / latex 由 pandoc 直接写。
+/// Markdown 文件 → 目标格式。
+///
+/// PDF 显式走 typst：weavon 的内置引擎缺 CJK 字体，pandoc 也不带字体。
+/// 两边的转换器都不带字体，所以没有 typst 时直接报错，不交出一份汉字
+/// 变成 `?` 的 PDF。
 pub fn export_document(
     markdown_path: &Path,
     target_path: &Path,
     format: &str,
 ) -> Result<(), String> {
-    let pandoc = pandoc_path()
-        .ok_or_else(|| "未找到 pandoc。安装后可用：brew install pandoc typst".to_string())?;
+    let converter = converter().ok_or_else(|| {
+        "未找到 weavon 或 pandoc。安装其一后可用：brew install weavon".to_string()
+    })?;
     let resource = markdown_path
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let mut command = Command::new(&pandoc);
+    let work_dir = work_dir_for(target_path);
+    let mut command = Command::new(converter.program());
     command
+        .current_dir(&work_dir)
         .arg(markdown_path)
         .arg("-o")
         .arg(target_path)
@@ -225,26 +282,233 @@ pub fn export_document(
         .arg(&resource)
         .arg("--standalone");
     if format == "pdf" {
-        if which("typst").is_some() {
-            command.arg("--pdf-engine=typst");
-        }
+        let Some(engine) = pdf_engine_arg() else {
+            return Err("PDF 导出需要 typst。安装后可用：brew install typst".to_string());
+        };
+        command.arg(engine);
     } else {
         command.arg("-t").arg(format);
     }
     let output = command
         .output()
-        .map_err(|e| format!("启动 pandoc 失败：{e}"))?;
+        .map_err(|e| format!("启动 {} 失败：{e}", converter.name()))?;
     if output.status.success() {
         return Ok(());
     }
     Err(format!(
-        "pandoc 导出失败：{}",
+        "{} 导出失败：{}",
+        converter.name(),
         String::from_utf8_lossy(&output.stderr).trim()
     ))
 }
 
-pub fn export_pdf(markdown_path: &Path, pdf_path: &Path) -> Result<(), String> {
-    export_document(markdown_path, pdf_path, "pdf")
+/// 导出排版模板。每个模板给 PDF 一套版心、字体与行距，正文由 weavon
+/// 从 Markdown 生成 Typst 源码，再套上模板的 preamble 交给 typst 编译。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Template {
+    /// 阅读稿：宋体正文、1.6 行距、A4 纵向，适合长时间阅读。
+    #[default]
+    Reading,
+    /// 打印稿：五号字、紧凑行距、段首缩进，接近 Word 论文观感。
+    Print,
+    /// 手稿：大字号、双倍行距、宽边距，便于批注与校改。
+    Manuscript,
+}
+
+impl Template {
+    pub fn label(self) -> &'static str {
+        match self {
+            Template::Reading => "阅读稿",
+            Template::Print => "打印稿",
+            Template::Manuscript => "手稿",
+        }
+    }
+
+    /// 菜单里的一行说明，写清版心差异而不是形容词。
+    pub fn detail(self) -> &'static str {
+        match self {
+            Template::Reading => "A4 · 宋体 11pt · 行距 1.6 · 页边距 22/25mm",
+            Template::Print => "A4 · 宋体 10.5pt · 行距 1.4 · 段首缩进 2 字",
+            Template::Manuscript => "A4 · 宋体 13pt · 行距 2.0 · 页边距 30/30mm",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Template::Reading => "reading",
+            Template::Print => "print",
+            Template::Manuscript => "manuscript",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Template {
+        match key {
+            "print" => Template::Print,
+            "manuscript" => Template::Manuscript,
+            _ => Template::Reading,
+        }
+    }
+
+    fn font_size(self) -> &'static str {
+        match self {
+            Template::Reading => "11pt",
+            Template::Print => "10.5pt",
+            Template::Manuscript => "13pt",
+        }
+    }
+
+    fn line_stretch(self) -> &'static str {
+        match self {
+            Template::Reading => "1.6",
+            Template::Print => "1.4",
+            Template::Manuscript => "2.0",
+        }
+    }
+
+    fn margin(self) -> &'static str {
+        match self {
+            Template::Reading => "(x: 22mm, y: 25mm)",
+            Template::Print => "(x: 20mm, y: 22mm)",
+            Template::Manuscript => "(x: 30mm, y: 30mm)",
+        }
+    }
+
+    /// 传给转换器的 -V 变量。转换器自带的模板已经处理字体、行距、代码
+    /// 高亮与表格样式，这里只调版式参数，不再自己拼 preamble。
+    fn variables(self) -> Vec<&'static str> {
+        vec![
+            "-V",
+            self.font_size(),
+            "-V",
+            self.line_stretch(),
+            "-V",
+            "mainfont=Songti SC",
+            "-V",
+            "codefont=Menlo",
+            "-V",
+            "lang=zh",
+        ]
+    }
+
+    /// 追加在转换器模板之后、正文之前的版式覆盖。
+    ///
+    /// 转换器的 margin 变量会被写成不可用的值，A4 与标题编号也只能在这里
+    /// 覆盖；正文本身仍由转换器生成，语法高亮才能保住。
+    fn overrides(self) -> String {
+        let indent = if self == Template::Print {
+            "#set par(first-line-indent: (amount: 2em, all: true))\n"
+        } else {
+            ""
+        };
+        let margin = self.margin();
+        let mut out = String::new();
+        out.push_str(&format!("#set page(paper: \"a4\", margin: {margin})\n"));
+        out.push_str("#set heading(numbering: \"1.1\")\n");
+        out.push_str("#set par(justify: true, spacing: 1.1em)\n");
+        out.push_str(indent);
+        out.push_str("#show heading: it => block(above: 1.5em, below: 0.7em)[#it]\n");
+        out.push_str("#show raw.where(block: true): it => block(\n");
+        out.push_str("  width: 100%, inset: 8pt, radius: 3pt, fill: luma(245), stroke: 0.5pt + luma(215),\n");
+        out.push_str(")[#set text(size: 9pt); #it]\n");
+        out.push_str("#show table: set text(size: 9.5pt)\n");
+        out.push_str("#show figure: set block(breakable: false)\n");
+        out
+    }
+}
+
+/// 把版式覆盖插进转换器的输出：模板参数行结束之后、正文开始之前。
+///
+/// 转换器的输出是 `#show: doc => conf(` 加上若干参数行，再是 `)`，然后
+/// 正文。覆盖必须放在 conf(...) 之后，否则会被模板重新 set 回去；也必须
+/// 放在第一个标题之前，否则只对后半篇生效。
+fn insert_overrides(rendered: &str, overrides: &str) -> String {
+    let body_start = rendered.find("\n= ").map(|at| at + 1);
+    let Some(body_start) = body_start else {
+        return format!("{rendered}\n{overrides}");
+    };
+    format!(
+        "{}\n{}\n{}",
+        rendered[..body_start].trim_end(),
+        overrides.trim_end(),
+        &rendered[body_start..]
+    )
+}
+
+/// 把一个 Markdown 文件按模板排版成 PDF。
+///
+/// 转换器带 --standalone 输出完整 Typst 文档，它自带模板已经处理了语法
+/// 高亮（Skylighting 定义、颜色主题）、表格样式和参考文献。本应用只在
+/// 模板参数行之后、正文之前插入一段版式覆盖（页边距、标题编号、行距），
+/// 因此高亮与表格排版保留，版心由模板决定。
+///
+/// 转换器的 margin 变量会被写成不可用的值，A4 也只能在这里覆盖。
+pub fn export_pdf_with(
+    markdown_path: &Path,
+    pdf_path: &Path,
+    template: Template,
+) -> Result<(), String> {
+    let converter = converter().ok_or_else(|| {
+        "未找到 weavon 或 pandoc。安装其一后可用：brew install weavon".to_string()
+    })?;
+    let typst = locate("typst")
+        .ok_or_else(|| "PDF 导出需要 typst。安装后可用：brew install typst".to_string())?;
+    let work_dir = work_dir_for(pdf_path);
+    let stem = pdf_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "solomd-export".into());
+    let body_typ = work_dir.join(format!("{stem}.body.typ"));
+    let full_typ = work_dir.join(format!("{stem}.solomd.typ"));
+    let resource = markdown_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let result = (|| {
+        let output = Command::new(converter.program())
+            .current_dir(&work_dir)
+            .arg(markdown_path)
+            .arg("-o")
+            .arg(&body_typ)
+            .arg("--resource-path")
+            .arg(&resource)
+            .arg("-t")
+            .arg("typst")
+            .arg("--standalone")
+            // 用 tango 主题：weavon 的 default 主题会退回纯文本，没有 token 颜色。
+            .arg("--syntax-highlighting=tango")
+            .args(template.variables())
+            .output()
+            .map_err(|e| format!("启动 {} 失败：{e}", converter.name()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{} 导出失败：{}",
+                converter.name(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let rendered = std::fs::read_to_string(&body_typ)
+            .map_err(|e| format!("读取 Typst 正文失败：{e}"))?;
+        let source = insert_overrides(&rendered, &template.overrides());
+        std::fs::write(&full_typ, source).map_err(|e| format!("写入 Typst 文件失败：{e}"))?;
+        let output = Command::new(&typst)
+            .current_dir(&work_dir)
+            .arg("compile")
+            .arg(&full_typ)
+            .arg(pdf_path)
+            .output()
+            .map_err(|e| format!("启动 typst 失败：{e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "typst 排版失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&body_typ);
+    let _ = std::fs::remove_file(&full_typ);
+    result
 }
 
 #[cfg(test)]
@@ -257,9 +521,10 @@ pub fn export_epub(markdown_path: &Path, epub_path: &Path) -> Result<(), String>
     export_document(markdown_path, epub_path, "epub")
 }
 
+/// 导出 Typst 源码：weavon 直接产出可被 `typst compile` 接受的 .typ。
 #[cfg(test)]
-pub fn export_latex(markdown_path: &Path, latex_path: &Path) -> Result<(), String> {
-    export_document(markdown_path, latex_path, "latex")
+pub fn export_typst(markdown_path: &Path, typst_path: &Path) -> Result<(), String> {
+    export_document(markdown_path, typst_path, "typst")
 }
 
 #[cfg(test)]
@@ -318,8 +583,8 @@ mod tests {
     }
 
     #[test]
-    fn docx_and_epub_export_when_pandoc_exists() {
-        if pandoc_path().is_none() {
+    fn docx_and_epub_export_when_a_converter_exists() {
+        if converter().is_none() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("solomd-docx-{}", std::process::id()));
@@ -334,10 +599,10 @@ mod tests {
         export_epub(&md, &epub).unwrap();
         assert!(std::fs::read(&epub).unwrap().starts_with(b"PK"));
 
-        let latex = dir.join("doc.tex");
-        export_latex(&md, &latex).unwrap();
+        let typst = dir.join("doc.typ");
+        export_typst(&md, &typst).unwrap();
         assert!(
-            std::fs::read_to_string(&latex)
+            std::fs::read_to_string(&typst)
                 .unwrap()
                 .contains("中文正文")
         );
@@ -345,8 +610,68 @@ mod tests {
     }
 
     #[test]
-    fn pdf_export_when_pandoc_exists() {
-        if pandoc_path().is_none() {
+    fn work_dir_is_the_target_directory() {
+        assert_eq!(
+            work_dir_for(Path::new("/tmp/doc.pdf")),
+            PathBuf::from("/tmp")
+        );
+        // 只有文件名时退到临时目录，绝不留下空路径。
+        assert_eq!(work_dir_for(Path::new("doc.pdf")), std::env::temp_dir());
+    }
+
+    #[test]
+    fn pdf_engine_arg_is_an_absolute_path() {
+        let Some(engine) = pdf_engine_arg() else {
+            return;
+        };
+        let path = engine.trim_start_matches("--pdf-engine=");
+        assert!(
+            Path::new(path).is_absolute(),
+            "engine must be absolute for a GUI launch: {engine}"
+        );
+    }
+
+    /// 三个模板都必须能产出 PDF；不同模板的页边距不同，产物字节数也不同。
+    #[test]
+    fn every_template_renders() {
+        if converter().is_none() || locate("typst").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("solomd-tpl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("doc.md");
+        std::fs::write(
+            &md,
+            "# 标题\n\n正文段落，包含**加粗**与 `代码`。\n\n## 二级\n\n- 一\n- 二\n",
+        )
+        .unwrap();
+        let mut sizes = Vec::new();
+        for template in [Template::Reading, Template::Print, Template::Manuscript] {
+            let pdf = dir.join(format!("{}.pdf", template.key()));
+            export_pdf_with(&md, &pdf, template).unwrap();
+            let bytes = std::fs::read(&pdf).unwrap();
+            assert!(bytes.starts_with(b"%PDF"), "{}", template.key());
+            sizes.push((template.key(), bytes.len()));
+        }
+        // 手稿的页边距最大、字号最大，页面占用与阅读稿不同。
+        assert!(
+            sizes[0].1 != sizes[2].1,
+            "templates must differ in layout: {sizes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_keys_round_trip() {
+        for template in [Template::Reading, Template::Print, Template::Manuscript] {
+            assert_eq!(Template::from_key(template.key()), template);
+        }
+        assert_eq!(Template::from_key("unknown"), Template::Reading);
+    }
+
+    #[test]
+    fn pdf_export_when_a_converter_exists() {
+        if converter().is_none() || locate("typst").is_none() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("solomd-pdf-{}", std::process::id()));
@@ -354,7 +679,7 @@ mod tests {
         let md = dir.join("doc.md");
         let pdf = dir.join("doc.pdf");
         std::fs::write(&md, "# 标题\n\n中文正文。\n").unwrap();
-        export_pdf(&md, &pdf).unwrap();
+        export_pdf_with(&md, &pdf, Template::Reading).unwrap();
         let bytes = std::fs::read(&pdf).unwrap();
         assert!(bytes.starts_with(b"%PDF"));
         let _ = std::fs::remove_dir_all(&dir);

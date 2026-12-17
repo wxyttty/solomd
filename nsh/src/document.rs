@@ -23,6 +23,13 @@ struct DiskStamp {
     len: u64,
 }
 
+/// 比较磁盘内容与内存内容前统一 BOM 与换行符，避免只差换行就判定为脏。
+fn comparable(text: &str) -> String {
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n")
+}
+
 fn disk_stamp(path: &Path) -> Option<DiskStamp> {
     let meta = fs::metadata(path).ok()?;
     Some(DiskStamp {
@@ -498,12 +505,44 @@ impl Document {
         );
         let applied = self.session.run(&command);
         if applied {
-            self.dirty = true;
+            self.refresh_dirty();
         }
         applied
     }
 
-    /// 把 `text` 当作 Markdown，替换 `from..to`；空范围即插入。
+    /// 按当前文档内容与磁盘内容是否一致重算 dirty。
+    ///
+    /// 撤销或重做回到已保存的内容时，未保存标记必须消失；只看
+    /// "改过没有"会留下假标记。
+    pub fn refresh_dirty(&mut self) {
+        let Some(path) = self.path.clone() else {
+            // 未命名文档没有磁盘参照，改过就算脏。
+            self.dirty = true;
+            return;
+        };
+        let Ok(disk) = std::fs::read_to_string(&path) else {
+            self.dirty = true;
+            return;
+        };
+        let mine = self.current_markdown().unwrap_or_default();
+        self.dirty = comparable(&disk) != comparable(&mine);
+        if !self.dirty {
+            self.disk_stamp = disk_stamp(&path);
+        }
+    }
+
+        pub fn redo(&mut self) -> bool {
+        let command = nsh_base::rich_editor::commands::command(
+            nsh_base::rich_editor::extensions::history::redo,
+        );
+        let applied = self.session.run(&command);
+        if applied {
+            self.refresh_dirty();
+        }
+        applied
+    }
+
+/// 把 `text` 当作 Markdown，替换 `from..to`；空范围即插入。
     pub fn replace_selection(&mut self, from: usize, to: usize, text: &str) -> Result<(), String> {
         let fragment = MarkdownFormat::default()
             .parse_fragment(&self.schema, text)

@@ -59,6 +59,9 @@ pub struct Settings {
     pub theme: String,
     #[serde(default)]
     pub theme_json: Option<String>,
+    /// PDF 排版模板的 key：reading / print / manuscript。
+    #[serde(default = "default_pdf_template")]
+    pub pdf_template: String,
     #[serde(default)]
     pub ai: AiSettings,
 }
@@ -83,6 +86,10 @@ fn default_appearance() -> String {
     "system".into()
 }
 
+fn default_pdf_template() -> String {
+    "reading".into()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -98,6 +105,7 @@ impl Default for Settings {
             appearance: default_appearance(),
             theme: default_theme(),
             theme_json: None,
+            pdf_template: default_pdf_template(),
             ai: AiSettings::default(),
         }
     }

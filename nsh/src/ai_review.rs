@@ -8,7 +8,7 @@ use nsh_base::rich_editor::{
     model::{Node, NodeSpec},
     view::{NodeView, NodeViewCx},
 };
-use nsh_base::theme;
+use nsh_base::{TextViewClasses, text_view, theme};
 use nsh_core::prelude::*;
 use serde_json::Value;
 
@@ -135,25 +135,41 @@ impl NodeView for AiReviewView {
             }
         };
 
-        let pane =
-            |label: &'static str, body: String, color: fn() -> nsh_core::prelude::AdaptiveColor| {
-                view()
-                    .flex_1()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        text(label)
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().muted_foreground),
-                    )
-                    .child(
-                        text(body)
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(color),
-                    )
-            };
+        let pane = |label: &'static str,
+                    body: AnyElement,
+                    color: fn() -> nsh_core::prelude::AdaptiveColor| {
+            view()
+                .flex_1()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(label)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(color)
+                        .child(body),
+                )
+        };
+        // 建议按 Markdown 渲染，与面板里的预览一致；原文是纯文本，
+        // 逐字比较时不能被当成标记解析。
+        let mut suggestion_classes = TextViewClasses::default();
+        suggestion_classes.root = Some("text-[12px] leading-[18px]".into());
+        let original_pane =
+            pane("原文", text(original).into_element(), || theme().muted_foreground);
+        let suggestion_pane = pane(
+            "AI 建议",
+            text_view()
+                .markdown(result_for_button.clone())
+                .classes(suggestion_classes)
+                .into_element(),
+            || theme().primary,
+        );
 
         view()
             .w_full()
@@ -175,8 +191,8 @@ impl NodeView for AiReviewView {
                     .mt(px(8.0))
                     .flex_row()
                     .gap(px(14.0))
-                    .child(pane("原文", original, || theme().muted_foreground))
-                    .child(pane("AI 建议", result, || theme().primary)),
+                    .child(original_pane)
+                    .child(suggestion_pane),
             )
             .child(
                 view()
