@@ -30,6 +30,66 @@ pub struct SearchSpec<'a> {
     pub range: Option<(usize, usize)>,
 }
 
+/// 摘出 mdast 确认的 HTML 节点原文与引用式链接定义行。
+///
+/// NSH 解析把 HTML 当普通文本，序列化会给它加转义反斜杠；`[id]: url` 定义则
+/// 整行丢弃。这里只记录，不改正文：写盘时把转义形式换回原文、把定义附在文末。
+fn preserve_unsupported(body: &str) -> (Vec<String>, Vec<String>) {
+    use markdown::mdast::Node as Mdast;
+
+    fn collect(node: &Mdast, body: &str, htmls: &mut Vec<String>, defs: &mut Vec<String>) {
+        match node {
+            Mdast::Html(html) => {
+                let raw = html
+                    .position
+                    .as_ref()
+                    .and_then(|pos| body.get(pos.start.offset..pos.end.offset))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| html.value.clone());
+                htmls.push(raw);
+            }
+            Mdast::Definition(def) => {
+                if let Some(pos) = &def.position
+                    && let Some(raw) = body.get(pos.start.offset..pos.end.offset)
+                {
+                    defs.push(raw.trim_end().to_string());
+                }
+            }
+            _ => {}
+        }
+        if let Some(children) = node.children() {
+            for child in children {
+                collect(child, body, htmls, defs);
+            }
+        }
+    }
+
+    let Ok(tree) = markdown::to_mdast(body, &markdown::ParseOptions::gfm()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut htmls = Vec::new();
+    let mut defs = Vec::new();
+    collect(&tree, body, &mut htmls, &mut defs);
+    (htmls, defs)
+}
+
+/// 把序列化时被加上转义反斜杠的 HTML 原文换回来；每个字符前的反斜杠可有可无。
+fn restore_html(body: &str, htmls: &[String]) -> String {
+    let mut out = body.to_string();
+    for raw in htmls {
+        let pattern: String = raw
+            .chars()
+            .map(|c| format!(r"\\?{}", regex::escape(&c.to_string())))
+            .collect();
+        if let Ok(re) = regex::Regex::new(&pattern) {
+            out = re
+                .replace_all(&out, |_: &regex::Captures| raw.as_str())
+                .into_owned();
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DiskStamp {
     modified: std::time::SystemTime,
@@ -101,6 +161,10 @@ pub struct Document {
     source_override: Option<String>,
     /// front matter 原文（含上下 `---`，不含结尾换行）。
     front_matter: String,
+    /// 原始正文里的 HTML 节点原文；序列化时转义了 `<` 等字符，写盘时换回。
+    html_snapshots: Vec<String>,
+    /// 原样保留的引用式链接定义行（写盘时附在正文后）。
+    link_defs: Vec<String>,
     eol: Eol,
     disk_stamp: Option<DiskStamp>,
     schema: Schema,
@@ -144,6 +208,8 @@ impl Document {
             ),
             source_override: None,
             front_matter: String::new(),
+            html_snapshots: Vec::new(),
+            link_defs: Vec::new(),
             eol: Eol::Lf,
             disk_stamp: None,
             schema,
@@ -173,11 +239,14 @@ impl Document {
         let eol = Eol::detect(&raw);
         let text = strip_bom(&eol.normalize(&raw));
         let (front_matter, body) = split_front_matter(&text);
+        let (html_snapshots, link_defs) = preserve_unsupported(&body);
         let body = absolutize_image_paths(&body, path.as_deref().and_then(Path::parent));
         let state = self.build_state(&body)?;
         self.session.update_state(state);
         self.path = path;
         self.front_matter = front_matter;
+        self.html_snapshots = html_snapshots;
+        self.link_defs = link_defs;
         self.eol = eol;
         self.source_override = None;
         self.dirty = false;
@@ -209,10 +278,13 @@ impl Document {
         let eol = Eol::detect(source);
         let text = strip_bom(&eol.normalize(source));
         let (front_matter, body) = split_front_matter(&text);
+        let (html_snapshots, link_defs) = preserve_unsupported(&body);
         let body = absolutize_image_paths(&body, self.path.as_deref().and_then(Path::parent));
         let state = self.build_state(&body)?;
         self.session.update_state(state);
         self.front_matter = front_matter;
+        self.html_snapshots = html_snapshots;
+        self.link_defs = link_defs;
         self.eol = eol;
         self.source_override = None;
         self.dirty = true;
@@ -271,6 +343,7 @@ impl Document {
             .map_err(|e| format!("Markdown 序列化失败：{e}"))?;
         let body = crate::toc::restore_marker(&body);
         let body = crate::footnote::restore_markdown(&body);
+        let body = restore_html(&body, &self.html_snapshots);
         let body = match self.path.as_deref().and_then(Path::parent) {
             Some(dir) => relativize_image_paths(&body, dir),
             None => body,
@@ -281,6 +354,18 @@ impl Document {
             out.push('\n');
         }
         out.push_str(&body);
+        if !self.link_defs.is_empty() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            for def in &self.link_defs {
+                out.push_str(def);
+                out.push('\n');
+            }
+        }
         if !out.ends_with('\n') {
             out.push('\n');
         }
