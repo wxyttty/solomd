@@ -1145,6 +1145,40 @@ mod tests {
     }
 
     #[test]
+    fn moves_table_rows_and_columns() {
+        let mut doc = Document::new();
+        doc.apply_text(
+            None,
+            "| h1 | h2 |\n| --- | --- |\n| a | b |\n| c | d |\n".into(),
+        )
+        .unwrap();
+        assert!(
+            doc.run_command_args(
+                "moveTableRow",
+                serde_json::json!({ "table": 0, "from": 2, "to": 1 }),
+            )
+            .unwrap()
+        );
+        let saved = doc.current_markdown().unwrap();
+        let a = saved.find("| a | b |").unwrap();
+        let c = saved.find("| c | d |").unwrap();
+        assert!(c < a, "row order was not swapped: {saved}");
+        assert!(
+            doc.run_command_args(
+                "moveTableColumn",
+                serde_json::json!({ "table": 0, "from": 1, "to": 0 }),
+            )
+            .unwrap()
+        );
+        let saved = doc.current_markdown().unwrap();
+        let first_line = saved.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("h2") && first_line.find("h2") < first_line.find("h1"),
+            "column order was not swapped: {saved}"
+        );
+    }
+
+    #[test]
     fn inserts_a_toc_block() {
         let mut doc = Document::new();
         doc.insert_toc().unwrap();

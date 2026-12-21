@@ -1203,6 +1203,8 @@ pub fn App() -> impl IntoElement {
     let table_delete = table_command(doc.clone(), message, refresh.clone(), "deleteTable");
 
     let table_menu: Rc<dyn Fn(&RichEditorTableMenu)> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
         let table_row_before = table_row_before.clone();
         let table_row_after = table_row_after.clone();
         let table_delete_row = table_delete_row.clone();
@@ -1228,6 +1230,39 @@ pub fn App() -> impl IntoElement {
                     let run = table_delete_row.clone();
                     move || run()
                 }));
+                // 行重排：NSH 的 moveTableRow 按整行搬移，带撤销。
+                let row = menu.row.unwrap_or(0);
+                let table = menu.table;
+                let move_row = |to: i64, edge: &'static str| {
+                    let doc = doc.clone();
+                    let refresh = refresh.clone();
+                    let message = message;
+                    Rc::new(move || {
+                        let target = i64::from(row) + to;
+                        if target < 0 {
+                            message.set(Some(edge.into()));
+                            return;
+                        }
+                        let args = serde_json::json!({
+                            "table": table,
+                            "from": row,
+                            "to": target,
+                        });
+                        match doc.borrow_mut().run_command_args("moveTableRow", args) {
+                            Ok(true) => refresh(),
+                            Ok(false) => message.set(Some(edge.into())),
+                            Err(error) => message.set(Some(error)),
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                items.push(MenuItem::new("上移行").on_select({
+                    let run = move_row(-1, "已经在第一行了");
+                    move || run()
+                }));
+                items.push(MenuItem::new("下移行").on_select({
+                    let run = move_row(1, "已经在最后一行了");
+                    move || run()
+                }));
             }
             if menu.column.is_some() {
                 if !items.is_empty() {
@@ -1243,6 +1278,38 @@ pub fn App() -> impl IntoElement {
                 }));
                 items.push(MenuItem::new("删除列").on_select({
                     let run = table_delete_column.clone();
+                    move || run()
+                }));
+                let column = menu.column.unwrap_or(0);
+                let table = menu.table;
+                let move_column = |to: i64, edge: &'static str| {
+                    let doc = doc.clone();
+                    let refresh = refresh.clone();
+                    let message = message;
+                    Rc::new(move || {
+                        let target = i64::from(column) + to;
+                        if target < 0 {
+                            message.set(Some(edge.into()));
+                            return;
+                        }
+                        let args = serde_json::json!({
+                            "table": table,
+                            "from": column,
+                            "to": target,
+                        });
+                        match doc.borrow_mut().run_command_args("moveTableColumn", args) {
+                            Ok(true) => refresh(),
+                            Ok(false) => message.set(Some(edge.into())),
+                            Err(error) => message.set(Some(error)),
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                items.push(MenuItem::new("左移列").on_select({
+                    let run = move_column(-1, "已经在第一列了");
+                    move || run()
+                }));
+                items.push(MenuItem::new("右移列").on_select({
+                    let run = move_column(1, "已经在最后一列了");
                     move || run()
                 }));
             }
@@ -5246,6 +5313,7 @@ fn sidebar_view(
                         }
                     })
                     .hover(|s| s.bg(move || theme().accent))
+                    .tooltip(hint_bubble(SharedString::from(text_value.clone())))
                     .on_press(move || document.borrow().goto(pos))
                     .child(
                         text(text_value)
