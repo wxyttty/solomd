@@ -55,6 +55,10 @@ pub enum Icon {
     Italic,
     /// 删除线。
     Strike,
+    /// 阅读模式。
+    Book,
+    /// 复制为富文本。
+    Copy,
 }
 
 /// 图标的内联 SVG 源码；描边 1.75，圆头圆角，与文字一样粗细的观感。
@@ -114,6 +118,12 @@ fn markup(icon: Icon) -> &'static str {
         }
         Icon::Strike => {
             r#"<path d="M16 4H9a3 3 0 0 0-2.83 4"/><path d="M14 12a4 4 0 0 1 0 8H6"/><path d="M4 12h16"/>"#
+        }
+        Icon::Book => {
+            r#"<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>"#
+        }
+        Icon::Copy => {
+            r#"<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#
         }
     }
 }

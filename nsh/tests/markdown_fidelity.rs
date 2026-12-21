@@ -55,3 +55,4 @@ fn save_preserves_reference_definitions_and_html() {
     assert!(saved.contains("<details>"), "source round trip lost details: {saved:?}");
     assert!(saved.contains("[ref]: https://example.com"), "source round trip lost definition: {saved:?}");
 }
+

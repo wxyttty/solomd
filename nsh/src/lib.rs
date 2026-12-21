@@ -5,6 +5,7 @@
 
 mod ai;
 mod ai_review;
+mod callout;
 mod code_block;
 mod document;
 mod draft;
@@ -45,7 +46,8 @@ use nsh_core::element::desktop::{
     MenuItem, current_window, popup_menu_at, set_application_menu, title_bar,
 };
 use nsh_core::element::set_color_scheme;
-use nsh_core::element::{Interactive, next_open_files, on_key};
+use nsh_core::element::{Interactive, next_open_files, on_key, on_key_with};
+use nsh_core::keymap::When;
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
@@ -1125,24 +1127,30 @@ pub fn App() -> impl IntoElement {
     let insert_toc: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
-        move || match doc.borrow_mut().insert_toc() {
-            Ok(()) => {
-                refresh();
-                doc.borrow().session.focus();
+        move || {
+            let result = doc.borrow_mut().insert_toc();
+            match result {
+                Ok(()) => {
+                    refresh();
+                    doc.borrow().session.focus();
+                }
+                Err(error) => message.set(Some(error)),
             }
-            Err(error) => message.set(Some(error)),
         }
     });
 
     let insert_table: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
-        move || match doc.borrow_mut().insert_table() {
-            Ok(()) => {
-                refresh();
-                doc.borrow().session.focus();
+        move || {
+            let result = doc.borrow_mut().insert_table();
+            match result {
+                Ok(()) => {
+                    refresh();
+                    doc.borrow().session.focus();
+                }
+                Err(error) => message.set(Some(error)),
             }
-            Err(error) => message.set(Some(error)),
         }
     });
 
@@ -1169,13 +1177,16 @@ pub fn App() -> impl IntoElement {
     let format: Rc<dyn Fn(&'static str, serde_json::Value)> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
-        move |name, args| match doc.borrow_mut().run_command_args(name, args) {
-            Ok(true) => {
-                refresh();
-                doc.borrow().session.focus();
+        move |name, args| {
+            let result = doc.borrow_mut().run_command_args(name, args);
+            match result {
+                Ok(true) => {
+                    refresh();
+                    doc.borrow().session.focus();
+                }
+                Ok(false) => message.set(Some("当前光标位置不能执行这个格式".into())),
+                Err(error) => message.set(Some(error)),
             }
-            Ok(false) => message.set(Some("当前光标位置不能执行这个格式".into())),
-            Err(error) => message.set(Some(error)),
         }
     });
 
@@ -1388,6 +1399,45 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    // 斜杠菜单：空段落输入 `/` 时浮在光标下方，选一项执行块命令。
+    let slash_open = signal(false);
+    let slash_query = signal(String::new());
+    let slash_x = signal(0.0f32);
+    let slash_y = signal(0.0f32);
+    let slash_from = signal(0usize);
+    let slash_head = signal(0usize);
+    let close_slash: Rc<dyn Fn()> = Rc::new(move || {
+        slash_open.set(false);
+        slash_query.set(String::new());
+    });
+
+    let reading = signal(false);
+    let toggle_reading: Rc<dyn Fn()> = Rc::new({
+        move || {
+            let next = !reading.get();
+            if next && source_mode.get_untracked() {
+                message.set(Some("先切回富文本，再进入阅读模式".into()));
+                return;
+            }
+            reading.set(next);
+            if next {
+                find_open.set(false);
+                focus_mode.set(false);
+            }
+            message.set(Some(
+                if next {
+                    "阅读模式：已锁定编辑（⌘⇧Y 退出）"
+                } else {
+                    "已退出阅读模式"
+                }
+                .into(),
+            ));
+            if !next {
+                message.set(None);
+            }
+        }
+    });
+
     let toggle_source: Rc<dyn Fn()> = Rc::new({
         let doc = doc.clone();
         let refresh = refresh.clone();
@@ -1397,7 +1447,11 @@ pub fn App() -> impl IntoElement {
                 message.set(Some("先完成或取消当前 AI 请求".into()));
                 return;
             }
+            if reading.get_untracked() {
+                return;
+            }
             find_open.set(false);
+            slash_open.set(false);
             if source_mode.get() {
                 let result = doc.borrow_mut().end_source();
                 match result {
@@ -1971,11 +2025,11 @@ pub fn App() -> impl IntoElement {
                     return;
                 }
                 let state = doc.borrow().session.state();
-                if state.selection().empty() {
+                let selection = state.selection();
+                if selection.empty() {
                     message.set(Some("先选中一段文字，再按「选区」".into()));
                     return;
                 }
-                let selection = state.selection();
                 find_scope.set(Some((selection.from(), selection.to())));
                 find_scope_on.set(true);
             }
@@ -1988,6 +2042,27 @@ pub fn App() -> impl IntoElement {
     });
 
     let close_find: Rc<dyn Fn()> = Rc::new(move || find_open.set(false));
+
+    // 复制为富文本：选区按 Markdown 序列化再转 HTML 片段，与纯文本一起放剪贴板。
+    let copy_rich: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            if source_mode.get_untracked() {
+                message.set(Some("复制为富文本只在富文本模式可用".into()));
+                return;
+            }
+            let selection = doc.borrow().selection_html();
+            match selection {
+                Some((text, html)) => {
+                    let mut item = ClipboardItem::default();
+                    item.text = text;
+                    item.html = Some(html);
+                    drop(set_clipboard_item(item));
+                }
+                None => message.set(Some("先选中一段文字".into())),
+            }
+        }
+    });
 
     let recompute_quick: Rc<dyn Fn()> = Rc::new({
         move || {
@@ -2141,6 +2216,12 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("全选")
                         .shortcut("mod+a")
                         .on_select(move || select_all()),
+                    MenuItem::new("复制为富文本")
+                        .shortcut("mod+shift+k")
+                        .on_select({
+                            let copy_rich = copy_rich.clone();
+                            move || copy_rich()
+                        }),
                     MenuItem::separator(),
                     MenuItem::new("查找与替换")
                         .shortcut("mod+f")
@@ -2216,6 +2297,13 @@ pub fn App() -> impl IntoElement {
                         .on_select({
                             let toggle_shortcuts = toggle_shortcuts.clone();
                             move || toggle_shortcuts()
+                        }),
+                    MenuItem::new("阅读模式")
+                        .shortcut("mod+shift+y")
+                        .checked(reading.get())
+                        .on_select({
+                            let toggle_reading = toggle_reading.clone();
+                            move || toggle_reading()
                         }),
                     MenuItem::new("源码模式")
                         .shortcut("mod+/")
@@ -2381,6 +2469,17 @@ pub fn App() -> impl IntoElement {
         let toggle_source = toggle_source.clone();
         move |_| toggle_source()
     });
+    on_key_with(
+        "mod+shift+y",
+        KeyOptions {
+            when: When::Always,
+            ..KeyOptions::default()
+        },
+        {
+            let toggle_reading = toggle_reading.clone();
+            move |_| toggle_reading()
+        },
+    );
     on_key("mod+shift+/", {
         let toggle_shortcuts = toggle_shortcuts.clone();
         move |_| toggle_shortcuts()
@@ -2391,6 +2490,8 @@ pub fn App() -> impl IntoElement {
         move |_| {
             if lightbox.get_untracked().is_some() {
                 lightbox.set(None);
+            } else if slash_open.get_untracked() {
+                close_slash();
             } else if shortcuts_open.get_untracked() {
                 shortcuts_open.set(false);
             } else if quick_open.get_untracked() {
@@ -2411,6 +2512,17 @@ pub fn App() -> impl IntoElement {
         let paste_plain = paste_plain.clone();
         move |_| paste_plain()
     });
+    on_key_with(
+        "mod+shift+k",
+        KeyOptions {
+            when: When::Always,
+            ..KeyOptions::default()
+        },
+        {
+            let copy_rich = copy_rich.clone();
+            move |_| copy_rich()
+        },
+    );
     on_key("mod+f", {
         let open_find = open_find.clone();
         move |_| open_find()
@@ -2525,7 +2637,46 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let refresh = refresh.clone();
         let recompute_find = recompute_find.clone();
-        move |_: &RichEditorChange| {
+        move |change: &RichEditorChange| {
+            // 斜杠菜单：空段落里输入 / 时打开，继续打字按已输入内容过滤。
+            if !reading.get_untracked() && !ai_review.get_untracked() {
+                let state = doc.borrow().session.state();
+                let selection = state.selection();
+                if selection.empty() {
+                    let head = selection.head();
+                    let mut in_paragraph = false;
+                    let mut before = String::new();
+                    if let Ok(resolved) = state.doc().resolve(head) {
+                        in_paragraph = resolved.parent().ty().name() == "paragraph";
+                        let start = resolved.start(resolved.depth);
+                        before = state
+                            .doc()
+                            .text_between(start, head, None, None);
+                    }
+                    if in_paragraph && before.starts_with('/') && !before.contains('\n') {
+                        slash_query.set(before[1..].to_string());
+                        slash_from.set(head - before.encode_utf16().count());
+                        slash_head.set(head);
+                        if !slash_open.get_untracked() {
+                            if let Some(bounds) = doc
+                                .borrow()
+                                .session
+                                .coords_at_pos(head)
+                            {
+                                let scroll = scroll_offset.get_untracked();
+                                slash_x.set(bounds.origin.x.0);
+                                slash_y.set((bounds.origin.y.0 - scroll + bounds.size.height.0).max(0.0));
+                            }
+                            slash_open.set(true);
+                        }
+                    } else if slash_open.get_untracked() {
+                        slash_open.set(false);
+                    }
+                } else if slash_open.get_untracked() {
+                    slash_open.set(false);
+                }
+            }
+            let _ = change;
             // 撤销/重做也走这里。是否脏要按磁盘内容比对，无条件置脏
             // 会让撤销回已保存状态后仍显示未保存标记。
             doc.borrow_mut().refresh_dirty();
@@ -2727,6 +2878,16 @@ pub fn App() -> impl IntoElement {
                     let open_ai = open_ai.clone();
                     move || open_ai()
                 }))
+                .child(icon_toggle(
+                    Icon::Book,
+                    "阅读",
+                    "阅读模式 ⌘⇧Y",
+                    move || reading.get(),
+                    {
+                        let toggle_reading = toggle_reading.clone();
+                        move || toggle_reading()
+                    },
+                ))
                 .child(dynamic({
                     let toggle_source = toggle_source.clone();
                     move || {
@@ -2869,7 +3030,7 @@ pub fn App() -> impl IntoElement {
             let insert_table = insert_table.clone();
             move || {
                 let has_document = doc_path.get().is_some() || stats.get().words > 0;
-                if focus_mode.get() || source_mode.get() || !has_document {
+                if focus_mode.get() || source_mode.get() || reading.get() || !has_document {
                     return view().into_element();
                 }
                 format_rail(
@@ -3041,6 +3202,7 @@ pub fn App() -> impl IntoElement {
                                                 let scroll_caret = scroll_caret.clone();
                                                 let refresh_for_drop = refresh.clone();
                                                 let format_bubble = format.clone();
+                                                let copy_bubble = copy_rich.clone();
                                                 let message_for_drop = message;
                                                 move || {
                                                     let focus = focus_mode.get();
@@ -3129,6 +3291,7 @@ pub fn App() -> impl IntoElement {
                                                         let cb = on_change.clone();
                                                         let open = open_ai.clone();
                                                         let format = format_bubble.clone();
+                                                        let copy_rich = copy_bubble.clone();
                                                         let doc_for_selection =
                                                             doc_for_selection.clone();
                                                         let drop_doc = doc_for_selection.clone();
@@ -3143,7 +3306,7 @@ pub fn App() -> impl IntoElement {
                                                         .w_full()
                                                         .test_id("editor")
                                                         .auto_focus(true)
-                                                        .editable(!ai_review.get())
+                                                        .editable(!ai_review.get() && !reading.get())
                                                         .focus_mode(Some("deepest".into()))
                                                         .classes(editor_classes(focus, size, leading))
                                                         // 启动页已经是空状态提示，正文不再重复一遍。
@@ -3276,7 +3439,9 @@ pub fn App() -> impl IntoElement {
                                                             }
                                                         })
                                                         .bubble_menu(dynamic(move || {
-                                                            if selection.get().empty {
+                                                            if selection.get().empty
+                                                                || reading.get()
+                                                            {
                                                                 return view().into_element();
                                                             }
                                                             let open = open.clone();
@@ -3325,6 +3490,15 @@ pub fn App() -> impl IntoElement {
                                                                     Icon::Code,
                                                                     mark("code"),
                                                                 ))
+                                                                .child(bubble_format_button(
+                                                                    "复制为富文本",
+                                                                    Icon::Copy,
+                                                                    {
+                                                                        let copy_rich =
+                                                                            copy_rich.clone();
+                                                                        move || copy_rich()
+                                                                    },
+                                                                ))
                                                                 .child(
                                                                     view()
                                                                         .mx(px(3.0))
@@ -3344,6 +3518,29 @@ pub fn App() -> impl IntoElement {
                                             }),
                                         ),
                                     )
+                                    .child(dynamic({
+                                        let format = format.clone();
+                                        let insert_table = insert_table.clone();
+                                        let insert_toc = insert_toc.clone();
+                                        let doc = doc.clone();
+                                        let refresh = refresh.clone();
+                                        move || {
+                                            slash_menu_view(
+                                                format.clone(),
+                                                insert_table.clone(),
+                                                insert_toc.clone(),
+                                                doc.clone(),
+                                                refresh.clone(),
+                                                slash_open,
+                                                slash_query,
+                                                slash_x,
+                                                slash_y,
+                                                slash_from,
+                                                slash_head,
+                                                source_mode,
+                                            )
+                                        }
+                                    }))
                                     .child(dynamic(move || {
                                         if typewriter.get() {
                                             view()
@@ -5175,6 +5372,116 @@ fn sidebar_view(
 fn status_text(stats: Stats) -> String {
     format!("{} 字 · 约 {} 分钟", stats.words, stats.minutes)
 }
+
+
+/// 斜杠菜单：空段落里输入 `/` 时浮在光标附近的块插入列表。
+fn slash_menu_view(
+    format: Rc<dyn Fn(&'static str, serde_json::Value)>,
+    insert_table: Rc<dyn Fn()>,
+    insert_toc: Rc<dyn Fn()>,
+    doc: Rc<RefCell<Document>>,
+    refresh: Rc<dyn Fn()>,
+    slash_open: Signal<bool>,
+    slash_query: Signal<String>,
+    slash_x: Signal<f32>,
+    slash_y: Signal<f32>,
+    slash_from: Signal<usize>,
+    slash_head: Signal<usize>,
+    source_mode: Signal<bool>,
+) -> AnyElement {
+    if !slash_open.get() || source_mode.get() {
+        return view().into_element();
+    }
+    let query = slash_query.get().to_lowercase();
+    let choose: Rc<dyn Fn(&'static str)> = Rc::new({
+        let format = format.clone();
+        let insert_table = insert_table.clone();
+        let insert_toc = insert_toc.clone();
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move |id: &'static str| {
+            let from = slash_from.get_untracked();
+            let head = slash_head.get_untracked();
+            let _ = doc.borrow_mut().replace_plain(from, head, "");
+            match id {
+                "h1" => format("toggleHeading", serde_json::json!({ "level": 1 })),
+                "h2" => format("toggleHeading", serde_json::json!({ "level": 2 })),
+                "h3" => format("toggleHeading", serde_json::json!({ "level": 3 })),
+                "list" => format("toggleBulletList", serde_json::json!({})),
+                "olist" => format("toggleOrderedList", serde_json::json!({})),
+                "task" => format("toggleTaskList", serde_json::json!({})),
+                "quote" => format("toggleBlockquote", serde_json::json!({})),
+                "code" => format("toggleCodeBlock", serde_json::json!({})),
+                "rule" => format("setHorizontalRule", serde_json::json!({})),
+                "table" => insert_table(),
+                "toc" => insert_toc(),
+                _ => {}
+            }
+            refresh();
+            slash_open.set(false);
+            slash_query.set(String::new());
+        }
+    });
+    let rows = SLASH_ITEMS
+        .iter()
+        .filter(|(id, label)| query.is_empty() || label.contains(&query) || id.contains(&query))
+        .map(|(id, label)| {
+            let choose = choose.clone();
+            let id = *id;
+            let label = *label;
+            button()
+                .w_full()
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(5.0))
+                .items_center()
+                .accessibility_label(label)
+                .hover(|style| style.bg(move || theme().accent))
+                .focus_visible(|style| style.bg(move || theme().accent))
+                .on_press(move || choose(id))
+                .child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                )
+                .into_element()
+        })
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        return view().into_element();
+    }
+    view()
+        .absolute()
+        .left(move || px(slash_x.get().min(420.0)))
+        .top(move || px(slash_y.get().min(520.0)))
+        .w(px(190.0))
+        .p(px(4.0))
+        .flex_col()
+        .gap(px(1.0))
+        .rounded(px(8.0))
+        .bg(move || theme().popover)
+        .border(px(1.0))
+        .border_color(move || theme().border)
+        .shadow_lg()
+        .test_id("slash-menu")
+        .children(rows)
+        .into_element()
+}
+
+/// 斜杠菜单的条目：命令 id 与显示名。
+const SLASH_ITEMS: &[(&str, &str)] = &[
+    ("h1", "一级标题"),
+    ("h2", "二级标题"),
+    ("h3", "三级标题"),
+    ("list", "无序列表"),
+    ("olist", "有序列表"),
+    ("task", "任务列表"),
+    ("quote", "引用"),
+    ("code", "代码块"),
+    ("rule", "分隔线"),
+    ("table", "表格"),
+    ("toc", "目录"),
+];
 
 /// 状态栏右侧的分隔符。
 fn status_separator() -> impl IntoElement {

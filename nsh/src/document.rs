@@ -37,7 +37,31 @@ pub struct SearchSpec<'a> {
 fn preserve_unsupported(body: &str) -> (Vec<String>, Vec<String>) {
     use markdown::mdast::Node as Mdast;
 
+    fn first_text(node: &Mdast) -> Option<&str> {
+        match node {
+            Mdast::Text(text) => Some(text.value.as_str()),
+            _ => node.children()?.iter().find_map(first_text),
+        }
+    }
+
+    /// GitHub Callout 的首行标记：`> [!NOTE]` 之类。
+    fn callout_marker(node: &Mdast) -> Option<String> {
+        let Mdast::Blockquote(_) = node else {
+            return None;
+        };
+        let first = node.children()?.first()?;
+        let text = first_text(first)?;
+        let rest = text.strip_prefix("[!")?;
+        let end = rest.find(']')?;
+        let kind = &rest[..end];
+        matches!(kind, "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION")
+            .then(|| format!("[!{kind}]"))
+    }
+
     fn collect(node: &Mdast, body: &str, htmls: &mut Vec<String>, defs: &mut Vec<String>) {
+        if let Some(marker) = callout_marker(node) {
+            htmls.push(marker);
+        }
         match node {
             Mdast::Html(html) => {
                 let raw = html
@@ -187,6 +211,7 @@ impl Document {
         let schema = manager.schema().clone();
         let mut plugins = manager.plugins();
         plugins.push(crate::highlight::plugin());
+        plugins.push(crate::callout::plugin());
         plugins.push(search::search(SearchOptions::default()));
         let mut commands = (**manager.commands()).clone();
         search::register_commands(&mut commands);
@@ -532,6 +557,31 @@ impl Document {
         }
         self.dirty = true;
         Ok(())
+    }
+
+    /// 当前选区的纯文本与 HTML 片段（富文本剪贴板用）；无选区返回 None。
+    pub fn selection_html(&self) -> Option<(String, String)> {
+        let state = self.session.state();
+        let selection = state.selection();
+        if selection.empty() {
+            return None;
+        }
+        let (from, to) = (selection.from(), selection.to());
+        let plain = state
+            .doc()
+            .text_between(from, to, Some("\n"), Some("\n"));
+        let slice = state.doc().slice(from, to, false).ok()?;
+        let doc = match self
+            .schema
+            .top_node_type()
+            .create(None, slice.content, Vec::new())
+        {
+            Ok(doc) => doc,
+            Err(_) => return None,
+        };
+        let markdown = MarkdownFormat::default().serialize(&doc).ok()?;
+        let html = markdown::to_html_with_options(&markdown, &markdown::Options::gfm()).ok()?;
+        Some((plain, html))
     }
 
     /// 把查找条件写进编辑器状态；匹配高亮由 search 插件按这些条件画。
