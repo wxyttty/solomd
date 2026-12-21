@@ -19,9 +19,11 @@ pub fn markdown_to_html_with_base(
     dark: bool,
     base: Option<&Path>,
 ) -> String {
-    let body =
-        markdown::to_html_with_options(strip_front_matter(markdown), &markdown::Options::gfm())
-            .unwrap_or_else(|error| format!("<pre>Markdown 解析失败：{error}</pre>"));
+    let markdown = crate::math_nodes::normalize_latex_delimiters(strip_front_matter(markdown));
+    let (markdown, math) = extract_math(&markdown);
+    let body = markdown::to_html_with_options(&markdown, &markdown::Options::gfm())
+        .unwrap_or_else(|error| format!("<pre>Markdown 解析失败：{error}</pre>"));
+    let body = apply_mathml(&body, &math);
     let (bg, fg, muted, border, code_bg, accent) = if dark {
         (
             "#1b1916", "#e9e3d8", "#a79e91", "#3a342d", "#24211d", "#e08a5f",
@@ -56,6 +58,8 @@ h1 {{ font-size: 2em; }} h2 {{ font-size: 1.5em; }} h3 {{ font-size: 1.25em; }}
 p, ul, ol, blockquote, table, pre {{ margin: 0.9em 0; }}
 a {{ color: var(--accent); }}
 blockquote {{ margin-left: 0; padding-left: 1em; border-left: 3px solid var(--border); color: var(--muted); }}
+.math-block {{ margin: 1.1em 0; text-align: center; overflow-x: auto; }}
+.math-block math {{ font-size: 1.05em; }}
 code {{ background: var(--code-bg); padding: 0.15em 0.35em; border-radius: 4px; font-size: 0.9em; }}
 pre {{ background: var(--code-bg); padding: 16px; border-radius: 8px; overflow-x: auto; }}
 pre code {{ background: none; padding: 0; }}
@@ -79,6 +83,118 @@ input[type="checkbox"] {{ margin-right: 0.5em; }}
 }
 
 /// 去掉 YAML front matter：HTML 正文不显示元数据。
+/// 从 Markdown 正文抽出 `$...$` / `$$...$$`（跳过代码块与行内代码），换成
+/// 纯 ASCII 占位符，转成 HTML 后再替换为 MathML。
+fn extract_math(input: &str) -> (String, Vec<(String, String, bool)>) {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut math: Vec<(String, String, bool)> = Vec::new();
+    let mut i = 0usize;
+    let mut in_fence = false;
+    let mut fence_char = 0u8;
+    let mut in_inline_code = false;
+    while i < bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if !in_inline_code && at_line_start {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j + 3 <= bytes.len()
+                && ((bytes[j] == 0x60 && bytes[j + 1] == 0x60 && bytes[j + 2] == 0x60)
+                    || (bytes[j] == b'~' && bytes[j + 1] == b'~' && bytes[j + 2] == b'~'))
+            {
+                let fc = bytes[j];
+                if !in_fence {
+                    in_fence = true;
+                    fence_char = fc;
+                } else if fc == fence_char {
+                    in_fence = false;
+                }
+                let line_end = input[i..].find('\n').map_or(bytes.len(), |off| i + off + 1);
+                out.push_str(&input[i..line_end]);
+                i = line_end;
+                continue;
+            }
+        }
+        if !in_fence && bytes[i] == 0x60 {
+            in_inline_code = !in_inline_code;
+            out.push('\u{60}');
+            i += 1;
+            continue;
+        }
+        if !in_fence && !in_inline_code && bytes[i] == b'$' {
+            let line_end = input[i..].find('\n').map_or(bytes.len(), |off| i + off);
+            if bytes.get(i + 1) == Some(&b'$') {
+                if let Some(rel) = input[i + 2..].find("$$") {
+                    let inner = input[i + 2..i + 2 + rel].trim();
+                    if !inner.is_empty() {
+                        let token = format!("SOLOMDHTMLMATH{}X", math.len());
+                        out.push_str(&token);
+                        math.push((token, inner.to_string(), true));
+                        i = i + 2 + rel + 2;
+                        continue;
+                    }
+                }
+            } else {
+                let mut j = i + 1;
+                let mut end = None;
+                while j < line_end {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b'$' {
+                        end = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(end) = end {
+                    let inner = &input[i + 1..end];
+                    if !inner.is_empty() && inner.trim() == inner {
+                        let token = format!("SOLOMDHTMLMATH{}X", math.len());
+                        out.push_str(&token);
+                        math.push((token, inner.to_string(), false));
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, math)
+}
+
+/// 一段 Markdown（无 front matter）转 HTML 片段；数学公式走同一套 MathML。
+pub fn fragment_html(markdown: &str) -> String {
+    let markdown = crate::math_nodes::normalize_latex_delimiters(markdown);
+    let (markdown, math) = extract_math(&markdown);
+    let body =
+        markdown::to_html_with_options(&markdown, &markdown::Options::gfm()).unwrap_or_default();
+    apply_mathml(&body, &math)
+}
+
+fn apply_mathml(html: &str, math: &[(String, String, bool)]) -> String {
+    let mut out = html.to_string();
+    for (token, latex, display) in math {
+        let mathml = crate::mathml::latex_to_mathml(latex, *display);
+        if *display {
+            let block = format!("<div class=\"math-block\">{mathml}</div>");
+            let wrapped = format!("<p>{token}</p>");
+            if out.contains(&wrapped) {
+                out = out.replace(&wrapped, &block);
+                continue;
+            }
+        }
+        out = out.replace(token, &mathml);
+    }
+    out
+}
+
 fn strip_front_matter(markdown: &str) -> &str {
     let normalized = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     let Some(rest) = normalized
@@ -580,6 +696,56 @@ mod tests {
         );
         assert!(html.contains("<table>"));
         assert!(html.contains("type=\"checkbox\""));
+    }
+
+    #[test]
+    fn html_math_uses_offline_mathml() {
+        let html = markdown_to_html(
+            "行内 $\\frac{a}{b}$ 与 \\(x^2\\)\n\n$$\\sum_{i=1}^n i$$\n\n~~~\n$not math$\n~~~\n",
+            "t",
+            false,
+        );
+        assert!(html.contains("<mfrac>"), "{html}");
+        assert!(html.contains("<msup>"), "{html}");
+        assert!(html.contains("display=\"block\""), "{html}");
+        assert!(html.contains("∑"), "{html}");
+        assert!(html.contains("$not math$"), "code block should stay literal: {html}");
+        assert!(!html.contains("SOLOMDHTMLMATH"), "{html}");
+    }
+
+    #[test]
+    fn formulas_survive_typst_and_docx_export() {
+        if converter().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("solomd-math-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("doc.md");
+        std::fs::write(
+            &md,
+            "行内 $a_1*b$ 与\n\n$$\\frac{1}{2}$$\n\n$$\\sum_{i=1}^n i$$\n",
+        )
+        .unwrap();
+        let typ = dir.join("doc.typ");
+        if export_typst(&md, &typ).is_ok() {
+            let source = std::fs::read_to_string(&typ).unwrap();
+            assert!(source.contains("a_1"), "formula lost escapes: {source}");
+            assert!(!source.contains("a\\_1"), "formula was escaped: {source}");
+        }
+        let docx = dir.join("doc.docx");
+        if export_docx(&md, &docx).is_ok() {
+            if let Ok(output) = std::process::Command::new("unzip")
+                .args(["-p"])
+                .arg(&docx)
+                .arg("word/document.xml")
+                .output()
+                && output.status.success()
+            {
+                let xml = String::from_utf8_lossy(&output.stdout);
+                assert!(xml.contains("oMath"), "docx has no OMML math: {xml:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

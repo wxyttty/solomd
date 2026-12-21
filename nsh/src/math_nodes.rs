@@ -128,7 +128,7 @@ pub fn rewrite_blocks(value: &mut Value, to_node: bool) {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        *value = paragraph(&format!("$${tex}$$"));
+        *value = paragraph(&math_token('B', &tex));
         return;
     }
     if !to_node && kind == INLINE {
@@ -138,7 +138,7 @@ pub fn rewrite_blocks(value: &mut Value, to_node: bool) {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        *value = text_node(&format!("${tex}$"), None);
+        *value = text_node(&math_token('I', &tex), None);
         return;
     }
     let Some(children) = object.get_mut("content").and_then(Value::as_array_mut) else {
@@ -232,6 +232,210 @@ fn block_tex(object: &serde_json::Map<String, Value>) -> Option<String> {
     (!tex.trim().is_empty()).then(|| tex.trim().to_string())
 }
 
+/// 写盘前把公式占位符换回 $tex$ / $$tex$$。
+///
+/// 公式不能直接以文本进 MarkdownFormat 序列化：序列化器会把下划线、星号、
+/// 反斜杠等当普通文本转义，导致编辑器、PDF 与 Word 导出的公式都损坏。
+/// 占位符只含 ASCII 字母数字，序列化不会改它。
+pub fn restore_markdown(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(start) = rest.find("SOLOMDMATH") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        match decode_token(rest) {
+            Some((kind, tex, consumed)) => {
+                if kind == 'B' {
+                    out.push_str("$$");
+                    out.push_str(&tex);
+                    out.push_str("$$");
+                } else {
+                    out.push('$');
+                    out.push_str(&tex);
+                    out.push('$');
+                }
+                rest = &rest[consumed..];
+            }
+            None => {
+                out.push_str("SOLOMDMATH");
+                rest = &rest["SOLOMDMATH".len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn fnv1a(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c9dc5;
+    for byte in bytes {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    hash
+}
+
+/// SOLOMDMATH<kind><hash8><hex>Z：hex 是 TeX 的 UTF-8 字节，hash 防误认。
+fn math_token(kind: char, tex: &str) -> String {
+    let mut hex = String::with_capacity(tex.len() * 2);
+    for byte in tex.as_bytes() {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let hash = fnv1a(tex.as_bytes());
+    format!("SOLOMDMATH{kind}{hash:08x}{hex}Z")
+}
+
+/// 解析一个占位符，返回（种类，TeX，消耗字节数）；校验失败返回 None。
+fn decode_token(text: &str) -> Option<(char, String, usize)> {
+    let rest = text.strip_prefix("SOLOMDMATH")?;
+    let kind = rest.chars().next()?;
+    if kind != 'I' && kind != 'B' {
+        return None;
+    }
+    let rest = &rest[1..];
+    if rest.len() < 9 {
+        return None;
+    }
+    let (hash_text, rest) = rest.split_at(8);
+    let hash = u32::from_str_radix(hash_text, 16).ok()?;
+    let hex_len = rest.find(|c: char| !c.is_ascii_hexdigit())?;
+    if rest[hex_len..].chars().next()? != 'Z' {
+        return None;
+    }
+    let hex = &rest[..hex_len];
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    if fnv1a(&bytes) != hash {
+        return None;
+    }
+    let tex = String::from_utf8(bytes).ok()?;
+    let consumed = "SOLOMDMATH".len() + 1 + 8 + hex_len + 1;
+    Some((kind, tex, consumed))
+}
+
+/// 把粘贴/插入文本里的 LaTeX 分隔符 \(...\)、\[...\] 规整成
+/// $...$ / $$...$$，跳过围栏代码与行内代码。
+pub fn normalize_latex_delimiters(input: &str) -> String {
+    normalize_latex_with_snapshots(input).0
+}
+
+/// 同 normalize_latex_delimiters，并给每个改写记录（渲染后文本、原文）对，
+/// 供文档保存时把未改动的公式还原成用户原来的分隔符。
+pub fn normalize_latex_with_snapshots(input: &str) -> (String, Vec<(String, String)>) {
+    if !input.contains("\\[") && !input.contains("\\(") {
+        return (input.to_string(), Vec::new());
+    }
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut snapshots = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut in_fence = false;
+    let mut fence_char = b'~';
+    let mut in_inline_code = false;
+    while i < bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if !in_inline_code && at_line_start {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j + 3 <= bytes.len()
+                && ((bytes[j] == 0x60 && bytes[j + 1] == 0x60 && bytes[j + 2] == 0x60)
+                    || (bytes[j] == b'~' && bytes[j + 1] == b'~' && bytes[j + 2] == b'~'))
+            {
+                let fc = bytes[j];
+                if !in_fence {
+                    in_fence = true;
+                    fence_char = fc;
+                } else if fc == fence_char {
+                    in_fence = false;
+                }
+                let line_end = input[i..].find('\n').map_or(bytes.len(), |off| i + off + 1);
+                out.push_str(&input[i..line_end]);
+                i = line_end;
+                continue;
+            }
+        }
+        if !in_fence && bytes[i] == 0x60 {
+            in_inline_code = !in_inline_code;
+            out.push('\u{60}');
+            i += 1;
+            continue;
+        }
+        if !in_fence && !in_inline_code && bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'['
+                && let Some(rel_end) = input[i + 2..].find("\\]")
+            {
+                let original = &input[i..i + 2 + rel_end + 2];
+                let inner = input[i + 2..i + 2 + rel_end].trim();
+                if !inner.is_empty() {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("$$");
+                    out.push('\n');
+                    out.push_str(inner);
+                    out.push('\n');
+                    out.push_str("$$");
+                    let after = i + 2 + rel_end + 2;
+                    if after < bytes.len() && bytes[after] != b'\n' {
+                        out.push('\n');
+                    }
+                    snapshots.push((format!("{}{}{}", "$$", inner, "$$"), original.to_string()));
+                    i = after;
+                    continue;
+                }
+            } else if bytes[i + 1] == b'('
+                && let Some(rel_end) = input[i + 2..].find("\\)")
+            {
+                let inner = input[i + 2..i + 2 + rel_end].trim();
+                let original = &input[i..i + 2 + rel_end + 2];
+                if !inner.is_empty() && !inner.contains('\n') {
+                    out.push('$');
+                    out.push_str(inner);
+                    out.push('$');
+                    snapshots.push((format!("{}{}{}", "$", inner, "$"), original.to_string()));
+                    i = i + 2 + rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, snapshots)
+}
+
+struct PasteMath;
+
+impl nsh_base::rich_editor::state::PluginSpec for PasteMath {
+    fn key(&self) -> nsh_base::rich_editor::state::PluginKey {
+        nsh_base::rich_editor::state::PluginKey::new("solomd-paste-math")
+    }
+
+    fn transform_pasted_text(
+        &self,
+        _state: &nsh_base::rich_editor::state::EditorState,
+        text: String,
+        _plain: bool,
+    ) -> String {
+        normalize_latex_delimiters(&text)
+    }
+}
+
+/// 粘贴文本时把 \(...\)、\[...\] 公式分隔符换成数学节点可解析的 $...$。
+pub fn plugin() -> std::sync::Arc<dyn nsh_base::rich_editor::state::PluginSpec> {
+    std::sync::Arc::new(PasteMath)
+}
+
 fn paragraph(text: &str) -> Value {
     json!({ "type": "paragraph", "content": [text_node(text, None)] })
 }
@@ -248,6 +452,7 @@ fn text_node(text: &str, marks: Option<Value>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use nsh_base::rich_editor::{
         extensions::ExtensionManager, formats::DocFormat, formats::MarkdownFormat, model::Schema,
     };
@@ -273,6 +478,7 @@ mod tests {
         assert!(json.contains("mathBlock"), "{json}");
         let back = crate::mermaid::to_markdown(&schema, &doc).unwrap();
         let markdown = MarkdownFormat::default().serialize(&back).unwrap();
+        let markdown = restore_markdown(&markdown);
         assert!(markdown.contains("$$"));
         assert!(markdown.contains("frac"));
     }
@@ -287,7 +493,39 @@ mod tests {
         assert!(json.contains("mathBlock"));
         let back = crate::mermaid::to_markdown(&schema, &doc).unwrap();
         let markdown = MarkdownFormat::default().serialize(&back).unwrap();
+        let markdown = restore_markdown(&markdown);
         assert!(markdown.contains("$x^2$"));
         assert!(markdown.contains("$$"));
+    }
+
+    #[test]
+    fn formulas_keep_tex_escapes_when_saved() {
+        let schema = schema();
+        let body = "行内 $a_1*b + \\frac{1}{2} + \\sqrt{x}$ 公式\n\n$$\\sum_{i=1}^n i$$\n";
+        let doc = crate::mermaid::from_markdown(&schema, body).unwrap();
+        let back = crate::mermaid::to_markdown(&schema, &doc).unwrap();
+        let markdown = MarkdownFormat::default().serialize(&back).unwrap();
+        let markdown = restore_markdown(&markdown);
+        assert!(
+            markdown.contains("$a_1*b + \\frac{1}{2} + \\sqrt{x}$"),
+            "escaped TeX: {markdown:?}"
+        );
+        assert!(
+            markdown.contains("$$\\sum_{i=1}^n i$$"),
+            "escaped block TeX: {markdown:?}"
+        );
+        assert!(!markdown.contains("SOLOMDMATH"));
+    }
+
+    #[test]
+    fn normalizes_latex_delimiters_outside_code() {
+        let input = "inline \\(x^2\\) and\n\\[\n\\frac{1}{2}\n\\]\n\u{60}\\(not math\\)\u{60}\n";
+        let (out, snaps) = normalize_latex_with_snapshots(input);
+        assert!(out.contains("inline $x^2$ and"), "{out}");
+        assert!(out.contains("$$\n\\frac{1}{2}\n$$"), "{out}");
+        assert!(out.contains("\\(not math\\)"), "code untouched: {out}");
+        assert_eq!(snaps.len(), 2);
+        let fenced = "```\n\\(x\\)\n```\n";
+        assert_eq!(normalize_latex_delimiters(fenced), fenced);
     }
 }

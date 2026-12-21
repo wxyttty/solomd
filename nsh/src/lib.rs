@@ -16,6 +16,7 @@ mod icons;
 mod image_view;
 mod math_nodes;
 mod math_render;
+mod mathml;
 mod mermaid;
 pub mod settings;
 mod toc;
@@ -1098,6 +1099,7 @@ pub fn App() -> impl IntoElement {
                 if text.is_empty() {
                     return;
                 }
+                let text = crate::math_nodes::normalize_latex_delimiters(&text);
                 if doc.borrow().session.paste_text(&text) {
                     doc.borrow_mut().dirty = true;
                     refresh();

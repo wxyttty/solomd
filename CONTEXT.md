@@ -53,7 +53,9 @@
 | 排版模板 | PDF 的版心预设：阅读稿 / 打印稿 / 手稿；只覆盖页边距、字号、行距与段首缩进，语法高亮仍由转换器模板负责 |
 | 版式覆盖 | 插在转换器模板参数之后、正文之前的一段 Typst 代码，用于盖掉 A4 与页边距 |
 | 导出 Word/ePub/Typst | 与 PDF 共用转换器；Word 为 docx，ePub 为 epub，Typst 为 typ |
-| 数学节点 | `$...$` → `mathInline`，`$$...$$` → `mathBlock`；RaTeX 画成 canvas，保存时还原 TeX |
+| 数学节点 | `$...$` → `mathInline`，`$$...$$` → `mathBlock`；RaTeX 画成 canvas，保存时还原 TeX；写盘用 `SOLOMDMATH…` 占位符避开 Markdown 转义 |
+| LaTeX 分隔符兼容 | `\(...\)` / `\[...\]` 在粘贴、插入与打开时规整为 `$...$` / `$$...$$`；未改动的公式保存时还原成原分隔符 |
+| MathML 导出 | 导出 HTML 与「复制为富文本」把常用 LaTeX 转成离线 MathML（`mathml.rs`）；PDF 由 typst、Word 由转换器出 OMML |
 | 表格命令 | 表格菜单通过命令表执行 addRowBefore/After、addColumnBefore/After、deleteRow/Column/Table、toggleHeaderRow，以及 moveTableRow/moveTableColumn 上下移行、左右移列 |
 | 图片 src 解析 | 富文本图片 NodeView 解码 `file://` 本地地址、`%XX` 百分号编码与 `localhost/`；其他 src 原样交给 NSH |
 | 脚注引用/定义 | `[^id]` → `footnoteRef`，`[^id]: text` 摘出后追加为 `footnoteDef`；保存还原 |

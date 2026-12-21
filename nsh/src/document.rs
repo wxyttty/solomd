@@ -187,6 +187,9 @@ pub struct Document {
     front_matter: String,
     /// 原始正文里的 HTML 节点原文；序列化时转义了 `<` 等字符，写盘时换回。
     html_snapshots: Vec<String>,
+    /// 被规整成 `$...$` / `$$...$$` 的 `\(...\)` / `\[...\]` 原文对，
+    /// 写盘时未改动的公式还原成用户原来的分隔符。
+    latex_delims: Vec<(String, String)>,
     /// 原样保留的引用式链接定义行（写盘时附在正文后）。
     link_defs: Vec<String>,
     eol: Eol,
@@ -212,6 +215,7 @@ impl Document {
         let mut plugins = manager.plugins();
         plugins.push(crate::highlight::plugin());
         plugins.push(crate::callout::plugin());
+        plugins.push(crate::math_nodes::plugin());
         plugins.push(search::search(SearchOptions::default()));
         let mut commands = (**manager.commands()).clone();
         search::register_commands(&mut commands);
@@ -234,6 +238,7 @@ impl Document {
             source_override: None,
             front_matter: String::new(),
             html_snapshots: Vec::new(),
+            latex_delims: Vec::new(),
             link_defs: Vec::new(),
             eol: Eol::Lf,
             disk_stamp: None,
@@ -264,6 +269,7 @@ impl Document {
         let eol = Eol::detect(&raw);
         let text = strip_bom(&eol.normalize(&raw));
         let (front_matter, body) = split_front_matter(&text);
+        let (body, latex_delims) = crate::math_nodes::normalize_latex_with_snapshots(&body);
         let (html_snapshots, link_defs) = preserve_unsupported(&body);
         let body = absolutize_image_paths(&body, path.as_deref().and_then(Path::parent));
         let state = self.build_state(&body)?;
@@ -271,6 +277,7 @@ impl Document {
         self.path = path;
         self.front_matter = front_matter;
         self.html_snapshots = html_snapshots;
+        self.latex_delims = latex_delims;
         self.link_defs = link_defs;
         self.eol = eol;
         self.source_override = None;
@@ -303,12 +310,14 @@ impl Document {
         let eol = Eol::detect(source);
         let text = strip_bom(&eol.normalize(source));
         let (front_matter, body) = split_front_matter(&text);
+        let (body, latex_delims) = crate::math_nodes::normalize_latex_with_snapshots(&body);
         let (html_snapshots, link_defs) = preserve_unsupported(&body);
         let body = absolutize_image_paths(&body, self.path.as_deref().and_then(Path::parent));
         let state = self.build_state(&body)?;
         self.session.update_state(state);
         self.front_matter = front_matter;
         self.html_snapshots = html_snapshots;
+        self.latex_delims = latex_delims;
         self.link_defs = link_defs;
         self.eol = eol;
         self.source_override = None;
@@ -368,7 +377,11 @@ impl Document {
             .map_err(|e| format!("Markdown 序列化失败：{e}"))?;
         let body = crate::toc::restore_marker(&body);
         let body = crate::footnote::restore_markdown(&body);
-        let body = restore_html(&body, &self.html_snapshots);
+        let body = crate::math_nodes::restore_markdown(&body);
+        let mut body = restore_html(&body, &self.html_snapshots);
+        for (converted, original) in &self.latex_delims {
+            body = body.replace(converted, original);
+        }
         let body = match self.path.as_deref().and_then(Path::parent) {
             Some(dir) => relativize_image_paths(&body, dir),
             None => body,
@@ -580,7 +593,8 @@ impl Document {
             Err(_) => return None,
         };
         let markdown = MarkdownFormat::default().serialize(&doc).ok()?;
-        let html = markdown::to_html_with_options(&markdown, &markdown::Options::gfm()).ok()?;
+        let markdown = crate::math_nodes::restore_markdown(&markdown);
+        let html = crate::export::fragment_html(&markdown);
         Some((plain, html))
     }
 
@@ -767,6 +781,7 @@ impl Document {
 
 /// 把 `text` 当作 Markdown，替换 `from..to`；空范围即插入。
     pub fn replace_selection(&mut self, from: usize, to: usize, text: &str) -> Result<(), String> {
+        let text = &crate::math_nodes::normalize_latex_delimiters(text);
         let fragment = MarkdownFormat::default()
             .parse_fragment(&self.schema, text)
             .map_err(|e| format!("Markdown 解析失败：{e}"))?;
@@ -1142,6 +1157,28 @@ mod tests {
         ] {
             assert!(doc.run_command(name).is_ok(), "{name}");
         }
+    }
+
+    #[test]
+    fn latex_math_delimiters_and_escapes_survive_save() {
+        let mut doc = Document::new();
+        doc.apply_text(
+            None,
+            "行内 \\(x^2\\) 与 \\(\\frac{a}{b}\\) 和 $a_1*b$\n\n\\[\n\\sum_{i=1}^n i\n\\]\n"
+                .into(),
+        )
+        .unwrap();
+        let json = doc.session.state().doc().to_json().to_string();
+        assert!(json.contains("mathInline"), "{json}");
+        assert!(json.contains("mathBlock"), "{json}");
+        let saved = doc.current_markdown().unwrap();
+        assert!(saved.contains("\\(x^2\\)"), "{saved}");
+        assert!(saved.contains("\\(\\frac{a}{b}\\)"), "{saved}");
+        assert!(saved.contains("$a_1*b$"), "{saved}");
+        assert!(
+            saved.contains("\\[\n\\sum_{i=1}^n i\n\\]"),
+            "display delimiters not restored: {saved}"
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ A single-file Markdown editor written in Rust. Open a `.md` file and start writi
 - **WYSIWYG editing**: headings, paragraphs, emphasis, strike, inline code, links, quotes, ordered/unordered/task lists, code blocks, tables, images, and horizontal rules. A format toolbar exposes headings, bold, italic, strike, inline code, lists, quotes, code blocks, tables, images and rules.
 - **Source mode**: `⌘/` switches between the rich document and raw Markdown. Front matter and line endings survive the round trip.
 - **Images**: `file://` local paths work (including percent-encoded names); paste or drop an image; it is copied into `assets/` beside the document, rendered from an absolute path while editing, and written back as a relative path on save.
-- **Code, diagrams, and math**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view; `[toc]` becomes a clickable outline; `$...$` and `$$...$$` render through RaTeX. Source mode edits fences and TeX source.
+- **Code, diagrams, and math**: syntax highlighting per language; a ` ```mermaid ` fence renders as SVG in the rich view; `[toc]` becomes a clickable outline; `$...$`, `$$...$$` and pasted `\(...\)` / `\[...\]` render through RaTeX, and unchanged formulas keep their original delimiters on save. Source mode edits fences and TeX source. HTML export and rich-text copy render formulas as offline MathML; PDF goes through typst and Word through the converter (OMML).
 - **Typography**: a read-only reading mode (`⌘⇧Y` or the “Read” toolbar button), a `/` slash menu in an empty paragraph for headings/lists/quotes/code/tables/TOC (typing filters it), rich-text copy (selection to HTML clipboard), and a selection bubble for bold/italic/strike/inline code, rich-text copy and AI writing; a 2px reading-progress line across the top of the editor; centered reading column, selectable font size and line height, light/dark/system appearance, focus mode that dims every block except the one being edited (`⌘⇧F` or the “Focus” toolbar button), typewriter mode that keeps the caret line around 42% from the top (`⌘⇧T` or the “Typewriter” button), and three palettes (Warm Paper, Graphite, Celadon) with light and dark variants.
 - **Export and print**: standalone themed HTML with local images embedded as data URIs, PDF, Word (docx), ePub, and Typst (`.typ`); the converter is `weavon` when present and `pandoc` otherwise. PDF has three layout templates (Reading / Print / Manuscript, switched from File → PDF layout template) that share A4, Songti body text, Menlo code and syntax highlighting; Print Preview uses the same template.
 - **Tabs**: several documents share one window; opening a file, `⌘T`, or the tab bar `+` adds a tab. Closing a tab saves documents that have a path. Each tab keeps its own undo history, scroll position and source mode; reopening the active file does not add a duplicate tab. Named tabs and the active tab are restored on the next launch; launching with a file argument opens only that file.
@@ -81,12 +81,12 @@ nsh/
   src/highlight.rs syntect code highlighting through RichEditor decorations
   src/mermaid.rs  Mermaid fence ↔ atom node, SVG rendering
   src/export.rs   HTML export, PDF layout templates, weavon (pandoc fallback)/typst export
-  src/find.rs     in-document matches with UTF-16 positions
   src/code_block.rs code block language label and copy button
   src/image_view.rs image presses and lightbox
   src/toc.rs      `[toc]` outline atom and heading jumps
   src/math_nodes.rs inline/block math nodes and Markdown round-trip
   src/math_render.rs RaTeX layout and canvas drawing
+  src/mathml.rs   LaTeX → offline MathML (HTML export and rich-text copy)
   theme.json      warm paper theme (light/dark)
   nsh.json        app metadata, file types, packaging
 docs/adr/         architecture decisions
@@ -96,7 +96,7 @@ docs/adr/         architecture decisions
 
 - macOS is verified: compile, unit tests, UI tests, and a real window launch.
 - Windows/Linux are kept buildable in direction but are not verified yet.
-- The native print dialog is not exposed by NSH, so printing goes through Print Preview; Mermaid, math, and footnotes are edited in source mode. HTML export keeps math as TeX text; PDF/Word/ePub/Typst typeset it through weavon or pandoc. Each tab keeps its own `Document` and history, so undo/redo, scroll position and source mode survive switching.
+- The native print dialog is not exposed by NSH, so printing goes through Print Preview; Mermaid, math, and footnotes are edited in source mode. HTML export renders math as offline MathML; PDF/Word/ePub/Typst typeset it through weavon or pandoc (Word produces OMML). Each tab keeps its own `Document` and history, so undo/redo, scroll position and source mode survive switching.
 
 ## License and credits
 
