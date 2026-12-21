@@ -21,7 +21,10 @@ SoloMD 的 Mermaid 围栏用 `mermaid-rs-renderer 0.3.1` 渲染 SVG。MarkVerse 
 - `mermaid.rs` 新增 `labels_render_as_text_not_foreign_object`（断言无 foreignObject、`<text>` ≥ 4、含中文标签）。
 - `mermaid.rs` 新增 `svg_rasterizes_through_nsh_svg_renderer`：用 `nsh_core::svg::rasterize`（与 app 内同一条 resvg 路径）把 merman 的 SVG 栅格化成功，且非背景像素 > 100。
 - `cargo test` 42 个测试二进制全绿；`cargo build`、启动冒烟、`nsh check` 通过。
-- 依赖成本（debug 构建，本机 Homebrew rustc 1.100.1）：`target/debug/solomd` 从 242,231,800 字节（231M）增到 271,237,960 字节（259M），约 +27.7 MiB（+12%）；`cargo check` 冷 37s、`cargo test` 冷 41s。release 体积与耗时未测。
+- 依赖成本（本机 10 核、Homebrew rustc 1.100.1，独立空 `CARGO_TARGET_DIR` 冷编译）：
+  - release 二进制：基线 `b5321f9`（无 merman）56,612,864 字节（54.0 MiB）→ 当前 78,652,768 字节（75.0 MiB），+22,039,904 字节（+21.0 MiB，+38.9%）。
+  - release 冷构建耗时：基线 124s（2m03s）→ 当前 144s（2m23s），+20s（+16.1%）。
+  - debug 二进制：242,231,800 字节 → 271,237,960 字节（+27.7 MiB，+12%）；`cargo check` 冷 37s、`cargo test` 冷 41s。
 
 ## Alternatives considered
 
