@@ -1,4 +1,4 @@
-//! Mermaid 围栏：解析为自定义 atom 节点，用 mermaid-rs-renderer 画成 SVG。
+//! Mermaid 围栏：解析为自定义 atom 节点，用 merman 画成 SVG。
 //!
 //! 磁盘上仍是标准 ```mermaid 围栏；进入编辑器时转成 `mermaid` 节点，保存时转回
 //! 代码围栏。atom 节点不能直接编辑，改图请用源码模式（⌘/）。
@@ -15,6 +15,7 @@ use nsh_base::rich_editor::{
 use nsh_base::theme;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
+use merman::{MermaidConfig, OperationControl, Renderer, SvgRequest};
 use serde_json::{Value, json};
 
 const NODE: &str = "mermaid";
@@ -39,6 +40,21 @@ struct MermaidView;
 /// 渲染缓存上限：长时间编辑多个图表时内存不随图表数量无界增长。
 const CACHE_LIMIT: usize = 24;
 
+/// 渲染器全局唯一：标签用 `<text>` 而不是 `<foreignObject>`，因为 NSH 的 SVG
+/// 解析器不认识 foreignObject，默认输出会在应用里丢掉全部标签。
+fn renderer() -> &'static Renderer {
+    static RENDERER: OnceLock<Renderer> = OnceLock::new();
+    RENDERER.get_or_init(|| {
+        Renderer::builder()
+            .with_site_config(MermaidConfig::from_value(json!({
+                "htmlLabels": false,
+                "flowchart": { "htmlLabels": false }
+            })))
+            .build()
+            .unwrap_or_else(|_| Renderer::new())
+    })
+}
+
 fn render_svg(source: &str) -> Result<String, String> {
     static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -49,7 +65,10 @@ fn render_svg(source: &str) -> Result<String, String> {
     {
         return Ok(svg);
     }
-    let svg = mermaid_rs_renderer::render(source).map_err(|error| error.to_string())?;
+    let svg = renderer()
+        .render_svg_with(source, SvgRequest::default(), OperationControl::default())
+        .map(|output| output.svg().to_string())
+        .map_err(|error| error.to_string())?;
     if let Ok(mut cache) = cache.lock() {
         if cache.len() >= CACHE_LIMIT {
             cache.clear();
@@ -200,6 +219,38 @@ mod tests {
         let markdown = MarkdownFormat::default().serialize(&back).unwrap();
         assert!(markdown.contains("```mermaid"));
         assert!(markdown.contains("graph TD"));
+    }
+
+    #[test]
+    fn labels_render_as_text_not_foreign_object() {
+        let svg = render_svg("graph TD\n  A[开始] --> B{判断可行}\n  B -->|是| C[完成]\n").unwrap();
+        assert!(
+            !svg.contains("foreignObject"),
+            "标签仍走 foreignObject，resvg 会丢标签"
+        );
+        assert!(
+            svg.matches("<text").count() >= 4,
+            "标签未输出为 text：{}",
+            svg.matches("<text").count()
+        );
+        assert!(
+            svg.contains("开始") && svg.contains("判断可行"),
+            "中文标签没有进 SVG"
+        );
+    }
+
+    #[test]
+    fn svg_rasterizes_through_nsh_svg_renderer() {
+        let svg = render_svg("graph TD\n  A[开始] --> B[完成]\n").unwrap();
+        let raster = nsh_core::svg::rasterize(svg.as_bytes(), 1024).expect("NSH resvg 解析失败");
+        assert!(raster.width > 0 && raster.height > 0, "{raster:?}");
+        let background = [255u8, 255, 255];
+        let drawn = raster
+            .pixels
+            .chunks_exact(4)
+            .filter(|pixel| pixel[..3] != background)
+            .count();
+        assert!(drawn > 100, "栅格化后没有可辨识内容：{drawn} 像素");
     }
 
     #[test]

@@ -29,6 +29,7 @@
 | `dynamic` | NSH 的响应式子视图构造器；用于按信号切换富文本 / 源码模式 |
 | 代码高亮 | syntect 把代码块 token 颜色算成 RichEditor 行内 decorations；不改文档内容 |
 | Mermaid 节点 | 编辑器内的 `mermaid` atom 节点，attrs.source 存围栏原文；保存时转回 ```mermaid 围栏 |
+| Mermaid 渲染 | `merman 0.12.5` 渲染 SVG，site config 关掉 htmlLabels（标签走 `<text>`，NSH 的 resvg 不认识 foreignObject）；按源文缓存 24 条 |
 | 导出 HTML | 用 `markdown` crate 转 GFM HTML，内联当前浅色/深色主题 |
 | 导出 PDF | 写临时 Markdown，转换器出完整 Typst 文档，插入版式覆盖后交 `typst compile`；缺转换器或 typst 时只报错 |
 | 打字机模式 | 选区变化时把光标行滚到视口上方约 42% 的排版模式 |

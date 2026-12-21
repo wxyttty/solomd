@@ -79,7 +79,7 @@ nsh/
   src/settings.rs 最近文件、会话标签、阅读宽度、字号与行距、外观、AI 连接信息
   src/ai.rs       OpenAI 兼容流式客户端、五项动作提示词
   src/highlight.rs syntect 代码块高亮（RichEditor decorations）
-  src/mermaid.rs  Mermaid 围栏 ↔ atom 节点、SVG 渲染
+  src/mermaid.rs  Mermaid 围栏 ↔ atom 节点、merman 渲染 SVG
   src/export.rs   HTML 导出、PDF 排版模板、weavon（缺省 pandoc）/typst 导出
   src/code_block.rs 代码块语言标签与复制按钮
   src/image_view.rs 图片点击与 lightbox

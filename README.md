@@ -79,7 +79,7 @@ nsh/
   src/settings.rs recent files, reading width, appearance, AI connection
   src/ai.rs       OpenAI-compatible streaming client and prompts
   src/highlight.rs syntect code highlighting through RichEditor decorations
-  src/mermaid.rs  Mermaid fence ↔ atom node, SVG rendering
+  src/mermaid.rs  Mermaid fence ↔ atom node, SVG rendering through merman
   src/export.rs   HTML export, PDF layout templates, weavon (pandoc fallback)/typst export
   src/code_block.rs code block language label and copy button
   src/image_view.rs image presses and lightbox

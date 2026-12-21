@@ -21,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-mermaid-rs-renderer = "0.3.1"
+merman = { version = "=0.12.5", default-features = false, features = ["core-diagrams", "svg", "directive-config", "layout-mermaid-legacy"] }
 syntect = { version = "5", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy", "default-themes"] }
 markdown = "1"
 regex = "1"
