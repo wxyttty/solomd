@@ -42,7 +42,7 @@
 
 ## 技术底座
 
-- NSH 固定 0.10.0 stable（`nsh-core` / `nsh-base` / `nsh-platform-macos`）；不得切 nightly 或 git main。
+- NSH 固定 0.10.1 stable（`nsh-core` / `nsh-base` / `nsh-platform-macos`）；不得切 nightly 或 git main。
 - 升级 NSH 时，必须同时改 `nsh/Cargo.toml` 的五处版本（三个 `[dependencies]` 加 `nsh-engine`、`nsh-testing`）并跑通 smoke。
 - 导出走 `weavon`，缺省回退 `pandoc`；PDF 两者都只经 `typst` 出字，缺 `typst` 时报错而不是交出汉字为 `?` 的 PDF。
 - 纯 Rust，无 TSX/JS 运行时；不得引入 QuickJS、webview 编辑器或 Tauri。
