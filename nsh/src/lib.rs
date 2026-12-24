@@ -49,7 +49,7 @@ use nsh_core::element::desktop::{
 use nsh_core::element::set_color_scheme;
 use nsh_core::element::{Interactive, next_open_files, on_key, on_key_with};
 use nsh_core::keymap::When;
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 use settings::Settings;
@@ -798,16 +798,19 @@ pub fn App() -> impl IntoElement {
     let open_dialog: Rc<dyn Fn()> = Rc::new({
         let open_doc = open_doc.clone();
         move || {
-            let picked = pick_paths(OpenDialog::files().filter(FileFilter::new(
-                "Markdown",
-                ["md", "markdown", "mdown", "mkd"],
-            )));
+            let picked = FileDialog::new()
+                .filter(FileFilter::new(
+                    "Markdown",
+                    ["md", "markdown", "mdown", "mkd"],
+                ))
+                .open_file();
             let open_doc = open_doc.clone();
+            let message = message;
             spawn(async move {
-                if let Ok(Some(paths)) = picked.await
-                    && let Some(path) = paths.into_iter().next()
-                {
-                    open_doc(path);
+                match picked.await {
+                    Ok(Some(path)) => open_doc(path),
+                    Ok(None) => {}
+                    Err(error) => message.set(Some(format!("打开对话框失败：{error}"))),
                 }
             });
         }
@@ -842,15 +845,17 @@ pub fn App() -> impl IntoElement {
                 .get_untracked()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
                 .unwrap_or_else(|| "未命名.md".into());
-            let picked = pick_save_path(
-                SaveDialog::new()
-                    .file_name(suggested)
-                    .filter(FileFilter::new("Markdown", ["md", "markdown"])),
-            );
+            let picked = FileDialog::new()
+                .file_name(suggested)
+                .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+                .save_file();
             let save_to = save_to.clone();
+            let message = message;
             spawn(async move {
-                if let Ok(Some(path)) = picked.await {
-                    save_to(path);
+                match picked.await {
+                    Ok(Some(path)) => save_to(path),
+                    Ok(None) => {}
+                    Err(error) => message.set(Some(format!("保存对话框失败：{error}"))),
                 }
             });
         }
@@ -884,15 +889,19 @@ pub fn App() -> impl IntoElement {
                     .map(Path::to_path_buf);
                 (markdown, stem, base_dir)
             };
-            let picked = pick_save_path(
-                SaveDialog::new()
-                    .file_name(format!("{stem}.html"))
-                    .filter(FileFilter::new("HTML", ["html"])),
-            );
+            let picked = FileDialog::new()
+                .file_name(format!("{stem}.html"))
+                .filter(FileFilter::new("HTML", ["html"]))
+                .save_file();
             let message = message;
             spawn(async move {
-                let Ok(Some(path)) = picked.await else {
-                    return;
+                let path = match picked.await {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(error) => {
+                        message.set(Some(format!("保存对话框失败：{error}")));
+                        return;
+                    }
                 };
                 export_running.set(true);
                 message.set(Some("正在导出 HTML…".into()));
@@ -941,14 +950,19 @@ pub fn App() -> impl IntoElement {
                 .map(|stem| stem.to_string_lossy().to_string())
                 .unwrap_or_else(|| "未命名".into());
             let chosen = template.get();
-            let picked = pick_save_path(
-                SaveDialog::new()
-                    .file_name(format!("{stem}.pdf"))
-                    .filter(FileFilter::new("PDF", ["pdf"])),
-            );
+            let picked = FileDialog::new()
+                .file_name(format!("{stem}.pdf"))
+                .filter(FileFilter::new("PDF", ["pdf"]))
+                .save_file();
+            let message = message;
             spawn(async move {
-                let Ok(Some(path)) = picked.await else {
-                    return;
+                let path = match picked.await {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(error) => {
+                        message.set(Some(format!("保存对话框失败：{error}")));
+                        return;
+                    }
                 };
                 export_running.set(true);
                 message.set(Some(format!("正在按「{}」排版…", chosen.label())));
@@ -1160,17 +1174,22 @@ pub fn App() -> impl IntoElement {
         let doc = doc.clone();
         let refresh = refresh.clone();
         move || {
-            let picked = pick_paths(OpenDialog::files().filter(FileFilter::new(
-                "图片",
-                [
-                    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif",
-                ],
-            )));
+            let picked = FileDialog::new()
+                .filter(FileFilter::new(
+                    "图片",
+                    [
+                        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif",
+                    ],
+                ))
+                .open_file();
             let doc = doc.clone();
             let refresh = refresh.clone();
+            let message = message;
             spawn(async move {
-                if let Ok(Some(paths)) = picked.await {
-                    insert_images(&doc, &refresh, &message, paths);
+                match picked.await {
+                    Ok(Some(path)) => insert_images(&doc, &refresh, &message, vec![path]),
+                    Ok(None) => {}
+                    Err(error) => message.set(Some(format!("打开对话框失败：{error}"))),
                 }
             });
         }
@@ -1420,15 +1439,18 @@ pub fn App() -> impl IntoElement {
     let import_theme: Rc<dyn Fn()> = Rc::new({
         let settings = settings.clone();
         move || {
-            let picked =
-                pick_paths(OpenDialog::files().filter(FileFilter::new("主题 JSON", ["json"])));
+            let picked = FileDialog::new()
+                .filter(FileFilter::new("主题 JSON", ["json"]))
+                .open_file();
             let settings = settings.clone();
             spawn(async move {
-                let Ok(Some(paths)) = picked.await else {
-                    return;
-                };
-                let Some(path) = paths.into_iter().next() else {
-                    return;
+                let path = match picked.await {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(error) => {
+                        message.set(Some(format!("打开对话框失败：{error}")));
+                        return;
+                    }
                 };
                 let Ok(json) = fs::read_to_string(&path) else {
                     message.set(Some("读取主题文件失败".into()));
@@ -2679,7 +2701,7 @@ pub fn App() -> impl IntoElement {
                 let doc = doc.borrow();
                 let head = doc.session.state().selection().head();
                 doc.session
-                    .coords_at_pos(head)
+                    .coords_at_pos(head, 0)
                     .map(|bounds| bounds.origin.y.0)
             }) else {
                 return;
@@ -2730,7 +2752,7 @@ pub fn App() -> impl IntoElement {
                             if let Some(bounds) = doc
                                 .borrow()
                                 .session
-                                .coords_at_pos(head)
+                                .coords_at_pos(head, 0)
                             {
                                 let scroll = scroll_offset.get_untracked();
                                 slash_x.set(bounds.origin.x.0);
@@ -4509,14 +4531,18 @@ fn file_export(
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())
             .unwrap_or_else(|| "未命名".into());
-        let picked = pick_save_path(
-            SaveDialog::new()
-                .file_name(format!("{stem}.{extension}"))
-                .filter(FileFilter::new(label, [extension])),
-        );
+        let picked = FileDialog::new()
+            .file_name(format!("{stem}.{extension}"))
+            .filter(FileFilter::new(label, [extension]))
+            .save_file();
         spawn(async move {
-            let Ok(Some(path)) = picked.await else {
-                return;
+            let path = match picked.await {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    message.set(Some(format!("保存对话框失败：{error}")));
+                    return;
+                }
             };
             export_running.set(true);
             message.set(Some(format!("正在导出 {label}…")));

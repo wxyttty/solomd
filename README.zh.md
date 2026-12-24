@@ -31,7 +31,7 @@
 
 ## 构建
 
-需要 Rust 1.97 或更新版本。NSH 固定 **0.10.1 stable**，不追 nightly。
+需要 Rust 1.97 或更新版本。NSH 固定 **0.11.0 stable**，不追 nightly。
 
 ```sh
 cd nsh
@@ -47,7 +47,7 @@ cargo test
 cargo build
 ```
 
-`nsh/` 是 NSH 0.10.1 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；`nsh` CLI 需 0.10 及以上（`nsh upgrade`），`nsh check` 与 `nsh build` 已验证。PDF/Word/ePub/Typst 导出需要 `weavon` 或 `pandoc`（`brew install weavon`），PDF 还需要 `typst`（`brew install typst`）；未安装时只会报错，不影响编辑。
+`nsh/` 是 NSH 0.11.0 的 Rust 应用。开发时 `cargo run` 直接启动 macOS 后端；`nsh` CLI 需 0.11 及以上（`nsh upgrade`），`nsh check` 与 `nsh build` 已验证。PDF/Word/ePub/Typst 导出需要 `weavon` 或 `pandoc`（`brew install weavon`），PDF 还需要 `typst`（`brew install typst`）；未安装时只会报错，不影响编辑。
 
 ```sh
 nsh package --target macos
