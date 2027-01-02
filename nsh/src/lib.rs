@@ -10,11 +10,14 @@ mod code_block;
 mod document;
 mod draft;
 mod export;
+mod fold;
 mod footnote;
 mod highlight;
 mod icons;
 mod image_view;
 mod math_nodes;
+mod rich_autopair;
+mod rich_fold;
 mod math_render;
 mod mathml;
 mod mermaid;
@@ -38,8 +41,8 @@ use nsh_base::editor::{EditorClasses, editor};
 use nsh_base::input;
 use nsh_base::{MarkdownOptions, MenuButtonItem, TextViewClasses, menu_button, text_view};
 use nsh_base::rich_editor::view::{
-    RichEditorChange, RichEditorClasses, RichEditorPastedFiles, RichEditorSelection,
-    RichEditorTableMenu, rich_editor,
+    PartStyles, RichEditorChange, RichEditorClasses, RichEditorPastedFiles, RichEditorSelection,
+    RichEditorStyles, RichEditorTableMenu, rich_editor,
 };
 use nsh_base::theme;
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
@@ -48,7 +51,7 @@ use nsh_core::element::desktop::{
 };
 use nsh_core::element::set_color_scheme;
 use nsh_core::element::{Interactive, next_open_files, on_key, on_key_with};
-use nsh_core::keymap::When;
+use nsh_core::keymap::{OverFocused, When};
 use nsh_core::file_dialog::{FileDialog, FileFilter};
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
@@ -85,6 +88,8 @@ struct TabState {
     scroll: f32,
     /// 切换标签时保留源码模式。
     source: bool,
+    /// 切换标签时保留源码与预览分屏。
+    split: bool,
 }
 
 impl TabState {
@@ -94,6 +99,7 @@ impl TabState {
             path,
             scroll: 0.0,
             source: false,
+            split: false,
         }
     }
 }
@@ -102,6 +108,39 @@ impl TabState {
 struct TabView {
     label: String,
     dirty: bool,
+}
+
+/// 命令面板的一项：标签、快捷键提示、检索关键词与执行动作。
+struct PaletteCommand {
+    label: &'static str,
+    shortcut: &'static str,
+    keywords: &'static str,
+    run: Rc<dyn Fn()>,
+}
+
+/// 设置中心的可选项：显示名、选中判断与执行动作。
+struct SettingChoice {
+    label: &'static str,
+    active: Rc<dyn Fn() -> bool>,
+    run: Rc<dyn Fn()>,
+}
+
+/// 设置中心的一行：分组、名称、检索关键词与一组互斥选项。
+struct SettingRow {
+    section: &'static str,
+    label: &'static str,
+    keywords: &'static str,
+    choices: Vec<SettingChoice>,
+}
+
+/// 导航历史上的一个位置：跨标签、跨源码/富文本。
+#[derive(Clone, Debug)]
+struct HistoryEntry {
+    tab: usize,
+    path: Option<PathBuf>,
+    pos: usize,
+    source: bool,
+    line: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -129,7 +168,7 @@ pub fn App() -> impl IntoElement {
         if let Some(json) = settings.borrow().theme_json.as_deref() {
             apply_theme_json(json);
         } else {
-            apply_theme("warm");
+            apply_theme("cobalt");
         }
     } else {
         apply_theme(&settings.borrow().theme);
@@ -222,6 +261,8 @@ pub fn App() -> impl IntoElement {
     let last_path = signal(doc.borrow().path.clone());
     let last_mtime = signal(doc.borrow().path.as_deref().and_then(modified_at));
     let dirty = signal(doc.borrow().dirty);
+    let line_ending = signal(doc.borrow().eol());
+    let encoding = signal(doc.borrow().encoding_name());
     let outline = signal(doc.borrow().outline());
     let stats = signal(doc.borrow().word_stats());
     // 字数统计要扫全文：连续输入时合并成一次，避免每个按键都全量扫描。
@@ -249,8 +290,29 @@ pub fn App() -> impl IntoElement {
     let font_size = signal(settings.borrow().font_size);
     let line_height = signal(settings.borrow().line_height);
     let theme_name = signal(settings.borrow().theme.clone());
+    let appearance_mode = signal(settings.borrow().appearance.clone());
     let source_mode = signal(false);
     let source_text = signal(SharedString::default());
+    let split_view = signal(false);
+    let preview_rev = signal(0u64);
+    let preview_error = signal(None::<String>);
+    let preview_doc = Rc::new(RefCell::new(Document::new()));
+    let rebuild_preview: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let preview_doc = preview_doc.clone();
+        move || {
+            let path = doc.borrow().path.clone();
+            let text = source_text.get_untracked().to_string();
+            match Document::preview(path, text) {
+                Ok(next) => {
+                    *preview_doc.borrow_mut() = next;
+                    preview_error.set(None);
+                }
+                Err(error) => preview_error.set(Some(error)),
+            }
+            preview_rev.update(|rev| *rev += 1);
+        }
+    });
     let selection = signal(SelectionInfo {
         empty: true,
         ..SelectionInfo::default()
@@ -285,10 +347,20 @@ pub fn App() -> impl IntoElement {
     let cursor_column = signal(1usize);
     let quick_open = signal(false);
     let shortcuts_open = signal(false);
+    let command_open = signal(false);
+    let command_query = signal(String::new());
+    let settings_open = signal(false);
+    let settings_query = signal(String::new());
     let quick_query = signal(String::new());
     let quick_results = signal(Vec::<String>::new());
     let lightbox = signal(None::<String>);
+    let math_edit = signal(None::<crate::math_nodes::MathEditTarget>);
+    let math_draft = signal(String::new());
+    let mermaid_view = signal(None::<String>);
+    let mermaid_zoom = signal(1.0f32);
     crate::image_view::install(lightbox);
+    crate::math_nodes::install_editor(math_edit, math_draft);
+    crate::mermaid::install_viewer(mermaid_view);
     // PDF 排版模板：随设置持久化，导出与打印预览共用同一个值。
     let template = signal(crate::export::Template::from_key(&settings.borrow().pdf_template));
     let ai_open = signal(false);
@@ -359,6 +431,8 @@ pub fn App() -> impl IntoElement {
                 let doc = doc.borrow();
                 doc_path.set(doc.path.clone());
                 dirty.set(doc.dirty);
+                line_ending.set(doc.eol());
+                encoding.set(doc.encoding_name());
                 // 大纲只服务侧栏；收起时不扫全文，切模式才不至于等一次遍历。
                 if sidebar.get_untracked() {
                     outline.set(doc.outline());
@@ -441,6 +515,7 @@ pub fn App() -> impl IntoElement {
         let tabs = tabs.clone();
         let refresh = refresh.clone();
         let refresh_tab_views = refresh_tab_views.clone();
+        let rebuild_preview = rebuild_preview.clone();
         let ai_busy = ai_busy.clone();
         move |index: usize| {
             if index == active_tab.get_untracked() {
@@ -454,8 +529,9 @@ pub fn App() -> impl IntoElement {
             if let Some(tab) = tabs.borrow_mut().get_mut(old) {
                 tab.scroll = scroll_offset.get_untracked();
                 tab.source = source_mode.get_untracked();
+                tab.split = split_view.get_untracked();
             }
-            let (target, target_scroll, target_source) = {
+            let (target, target_scroll, target_source, target_split) = {
                 let mut list = tabs.borrow_mut();
                 let Some(tab) = list.get_mut(index) else {
                     return;
@@ -475,7 +551,7 @@ pub fn App() -> impl IntoElement {
                         }
                     }
                 };
-                (target, tab.scroll, tab.source)
+                (target, tab.scroll, tab.source, tab.split)
             };
             let current = std::mem::replace(&mut *doc.borrow_mut(), target);
             if let Some(tab) = tabs.borrow_mut().get_mut(old) {
@@ -491,10 +567,14 @@ pub fn App() -> impl IntoElement {
                 sidebar.set(false);
             }
             source_mode.set(target_source);
+            split_view.set(target_split);
             if target_source {
                 source_text.set(doc.borrow().current_markdown().unwrap_or_default().into());
             } else {
                 source_text.set(SharedString::default());
+            }
+            if target_source && target_split {
+                rebuild_preview();
             }
             scroll_offset.set(target_scroll);
             find_open.set(false);
@@ -525,6 +605,7 @@ pub fn App() -> impl IntoElement {
         let tabs = tabs.clone();
         let refresh = refresh.clone();
         let refresh_tab_views = refresh_tab_views.clone();
+        let rebuild_preview = rebuild_preview.clone();
         let ai_busy = ai_busy.clone();
         move || {
             if ai_busy() {
@@ -554,6 +635,7 @@ pub fn App() -> impl IntoElement {
             tabs.borrow_mut().remove(index);
             let mut next_scroll = 0.0;
             let mut next_source = false;
+            let mut next_split = false;
             if tabs.borrow().is_empty() {
                 *doc.borrow_mut() = Document::new();
                 tabs.borrow_mut().push(TabState::new(None, None));
@@ -561,7 +643,7 @@ pub fn App() -> impl IntoElement {
                 sidebar.set(true);
             } else {
                 let next = index.min(tabs.borrow().len() - 1);
-                let (target, scroll, source) = {
+                let (target, scroll, source, split) = {
                     let mut list = tabs.borrow_mut();
                     let tab = list.get_mut(next).expect("inactive tab");
                     let target = match tab.doc.take() {
@@ -572,12 +654,13 @@ pub fn App() -> impl IntoElement {
                             .and_then(|path| Document::open(path).ok())
                             .unwrap_or_else(Document::new),
                     };
-                    (target, tab.scroll, tab.source)
+                    (target, tab.scroll, tab.source, tab.split)
                 };
                 *doc.borrow_mut() = target;
                 active_tab.set(next);
                 next_scroll = scroll;
                 next_source = source;
+                next_split = split;
                 if doc.borrow().path.is_none() {
                     sidebar.set(true);
                     sidebar_kind.set(SidebarKind::Recent);
@@ -587,10 +670,14 @@ pub fn App() -> impl IntoElement {
             }
             tab_generation.update(|generation| *generation += 1);
             source_mode.set(next_source);
+            split_view.set(next_split);
             if next_source {
                 source_text.set(doc.borrow().current_markdown().unwrap_or_default().into());
             } else {
                 source_text.set(SharedString::default());
+            }
+            if next_source && next_split {
+                rebuild_preview();
             }
             scroll_offset.set(next_scroll);
             find_open.set(false);
@@ -735,6 +822,7 @@ pub fn App() -> impl IntoElement {
             match result {
                 Ok(()) => {
                     source_mode.set(false);
+                    split_view.set(false);
                     source_text.set(SharedString::default());
                     find_open.set(false);
                     find_matches.set(Vec::new());
@@ -1383,6 +1471,7 @@ pub fn App() -> impl IntoElement {
                 Appearance::Dark => "dark",
                 Appearance::System => "system",
             };
+            appearance_mode.set(name.to_string());
             settings.borrow_mut().appearance = name.to_string();
             settings.borrow().save();
         }
@@ -1430,8 +1519,10 @@ pub fn App() -> impl IntoElement {
         move |name: String| {
             if apply_theme(&name) {
                 theme_name.set(name.clone());
-                settings.borrow_mut().theme = name;
-                settings.borrow().save();
+                let mut settings = settings.borrow_mut();
+                settings.theme = name;
+                settings.theme_version = 2;
+                settings.save();
             }
         }
     });
@@ -1460,6 +1551,7 @@ pub fn App() -> impl IntoElement {
                     Ok(tokens) => {
                         nsh_core::element::set_tokens(tokens);
                         settings.borrow_mut().theme = "custom".into();
+                        settings.borrow_mut().theme_version = 2;
                         settings.borrow_mut().theme_json = Some(json);
                         settings.borrow().save();
                         message.set(Some("已导入配色".into()));
@@ -1548,6 +1640,7 @@ pub fn App() -> impl IntoElement {
                 match result {
                     Ok(()) => {
                         source_mode.set(false);
+                        split_view.set(false);
                         message.set(None);
                         refresh();
                         doc.borrow().session.focus();
@@ -1560,11 +1653,73 @@ pub fn App() -> impl IntoElement {
                     Ok(text) => {
                         source_text.set(text.into());
                         source_mode.set(true);
+                        split_view.set(false);
                         message.set(None);
                     }
                     Err(e) => message.set(Some(e)),
                 }
             }
+        }
+    });
+
+    let toggle_split: Rc<dyn Fn()> = Rc::new({
+        let rebuild_preview = rebuild_preview.clone();
+        let toggle_source = toggle_source.clone();
+        move || {
+            if reading.get_untracked() {
+                return;
+            }
+            if !source_mode.get_untracked() {
+                toggle_source();
+                if !source_mode.get_untracked() {
+                    return;
+                }
+            }
+            let next = !split_view.get_untracked();
+            if next {
+                rebuild_preview();
+                split_view.set(true);
+                message.set(None);
+            } else {
+                split_view.set(false);
+            }
+        }
+    });
+
+    let set_encoding: Rc<dyn Fn(&'static encoding_rs::Encoding)> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move |chosen| {
+            doc.borrow_mut().set_encoding(chosen);
+            encoding.set(chosen.name());
+            message.set(Some(format!("保存编码已切换为 {}", chosen.name())));
+            refresh();
+        }
+    });
+    let set_line_ending: Rc<dyn Fn(crate::document::Eol)> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move |eol| {
+            {
+                let mut current = doc.borrow_mut();
+                current.set_eol(eol);
+                if source_mode.get_untracked() {
+                    source_text.set(current.current_markdown().unwrap_or_default().into());
+                }
+            }
+            line_ending.set(eol);
+            message.set(Some(format!("行尾符已切换为 {}", eol.label())));
+            refresh();
+        }
+    });
+    let toggle_eol: Rc<dyn Fn()> = Rc::new({
+        let set_line_ending = set_line_ending.clone();
+        move || {
+            let next = match line_ending.get_untracked() {
+                crate::document::Eol::Lf => crate::document::Eol::Crlf,
+                crate::document::Eol::Crlf => crate::document::Eol::Lf,
+            };
+            set_line_ending(next);
         }
     });
 
@@ -1946,10 +2101,135 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let history_back: Rc<RefCell<Vec<HistoryEntry>>> = Rc::new(RefCell::new(Vec::new()));
+    let history_forward: Rc<RefCell<Vec<HistoryEntry>>> = Rc::new(RefCell::new(Vec::new()));
+    let current_entry: Rc<dyn Fn() -> HistoryEntry> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            let current = doc.borrow();
+            let pos = current.session.state().selection().from();
+            HistoryEntry {
+                tab: active_tab.get_untracked(),
+                path: current.path.clone(),
+                pos,
+                source: source_mode.get_untracked(),
+                line: cursor_line.get_untracked().saturating_sub(1),
+            }
+        }
+    });
+    let record_history: Rc<dyn Fn()> = Rc::new({
+        let current_entry = current_entry.clone();
+        let history_back = history_back.clone();
+        let history_forward = history_forward.clone();
+        move || {
+            let entry = current_entry();
+            let same = history_back
+                .borrow()
+                .last()
+                .is_some_and(|last| {
+                    last.tab == entry.tab
+                        && last.path == entry.path
+                        && last.pos == entry.pos
+                        && last.source == entry.source
+                        && last.line == entry.line
+                });
+            if !same {
+                history_back.borrow_mut().push(entry);
+            }
+            history_forward.borrow_mut().clear();
+        }
+    });
+    let apply_entry: Rc<dyn Fn(HistoryEntry)> = Rc::new({
+        let doc = doc.clone();
+        let tabs = tabs.clone();
+        let load_tab = load_tab.clone();
+        let toggle_source = toggle_source.clone();
+        let ai_busy = ai_busy.clone();
+        move |entry: HistoryEntry| {
+            if ai_busy() {
+                message.set(Some("先完成或取消当前 AI 请求".into()));
+                return;
+            }
+            let target = {
+                let list = tabs.borrow();
+                let by_path = entry.path.as_ref().and_then(|path| {
+                    list.iter().position(|tab| {
+                        tab.path.as_ref() == Some(path)
+                            || tab
+                                .doc
+                                .as_ref()
+                                .is_some_and(|doc| doc.path.as_ref() == Some(path))
+                    })
+                });
+                by_path.unwrap_or_else(|| entry.tab.min(list.len().saturating_sub(1)))
+            };
+            if target != active_tab.get_untracked() {
+                load_tab(target);
+            }
+            if entry.source != source_mode.get_untracked() {
+                toggle_source();
+            }
+            if source_mode.get_untracked() {
+                let line = entry.line as u32;
+                set_timeout(Duration::from_millis(40), move || {
+                    if let Some(api) = source_editor.api::<nsh_base::EditorApi>() {
+                        api.go_to_line(line);
+                    }
+                });
+            } else {
+                doc.borrow().goto(entry.pos);
+            }
+            message.set(None);
+        }
+    });
+    let history_go_back: Rc<dyn Fn()> = Rc::new({
+        let history_back = history_back.clone();
+        let history_forward = history_forward.clone();
+        let current_entry = current_entry.clone();
+        let apply_entry = apply_entry.clone();
+        move || {
+            let entry = { history_back.borrow_mut().pop() };
+            let Some(entry) = entry else {
+                message.set(Some("没有可后退的导航历史".into()));
+                return;
+            };
+            history_forward.borrow_mut().push(current_entry());
+            apply_entry(entry);
+        }
+    });
+    let history_go_forward: Rc<dyn Fn()> = Rc::new({
+        let history_back = history_back.clone();
+        let history_forward = history_forward.clone();
+        let current_entry = current_entry.clone();
+        let apply_entry = apply_entry.clone();
+        move || {
+            let entry = { history_forward.borrow_mut().pop() };
+            let Some(entry) = entry else {
+                message.set(Some("没有可前进的导航历史".into()));
+                return;
+            };
+            history_back.borrow_mut().push(current_entry());
+            apply_entry(entry);
+        }
+    });
+    let navigate: Rc<dyn Fn(usize)> = Rc::new({
+        let doc = doc.clone();
+        let record_history = record_history.clone();
+        move |pos: usize| {
+            record_history();
+            doc.borrow().goto(pos);
+        }
+    });
+    crate::toc::install_jump(navigate.clone());
+
     let goto_find: Rc<dyn Fn(i64)> = Rc::new({
         let doc = doc.clone();
+        let record_history = record_history.clone();
         move |delta: i64| {
             if source_mode.get_untracked() {
+                if delta != 0 {
+                    record_history();
+                }
                 if let Some(api) = source_editor.api::<nsh_base::EditorApi>() {
                     let command = if delta < 0 {
                         nsh_base::EditorCommand::FindPrevious
@@ -1962,6 +2242,9 @@ pub fn App() -> impl IntoElement {
             }
             if find_matches.get_untracked().is_empty() {
                 return;
+            }
+            if delta != 0 {
+                record_history();
             }
             // delta 为 0 表示回到当前匹配（打开查找条、改条件后），
             // 非 0 才真正前后跳，跳转命令由 search 插件实现。
@@ -2155,6 +2438,56 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    let copy_markdown: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            if source_mode.get_untracked() {
+                message.set(Some("复制为 Markdown 只在富文本模式可用".into()));
+                return;
+            }
+            match doc.borrow().selection_markdown() {
+                Some(markdown) => {
+                    spawn(async move {
+                        let _ = nsh_core::element::set_clipboard_text(markdown).await;
+                    });
+                    message.set(Some("已复制为 Markdown".into()));
+                }
+                None => message.set(Some("先选中一段文字".into())),
+            }
+        }
+    });
+    let format_document: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        let refresh = refresh.clone();
+        move || {
+            match doc.borrow_mut().format_markdown() {
+                Ok(true) => {
+                    if source_mode.get_untracked() {
+                        source_text.set(
+                            doc.borrow().current_markdown().unwrap_or_default().into(),
+                        );
+                    }
+                    message.set(Some("已格式化文档".into()));
+                    refresh();
+                }
+                Ok(false) => message.set(Some("文档已是规范格式".into())),
+                Err(error) => message.set(Some(error)),
+            }
+        }
+    });
+    let toggle_fold: Rc<dyn Fn()> = Rc::new({
+        let doc = doc.clone();
+        move || {
+            if source_mode.get_untracked() || reading.get_untracked() {
+                message.set(Some("折叠只在富文本编辑模式可用".into()));
+                return;
+            }
+            if !doc.borrow_mut().toggle_fold_at_cursor() {
+                message.set(Some("光标不在可折叠的标题或 Callout 上".into()));
+            }
+        }
+    });
+
     let recompute_quick: Rc<dyn Fn()> = Rc::new({
         move || {
             let query = quick_query.get_untracked().to_lowercase();
@@ -2181,6 +2514,328 @@ pub fn App() -> impl IntoElement {
     let toggle_shortcuts: Rc<dyn Fn()> = Rc::new(move || {
         shortcuts_open.set(!shortcuts_open.get_untracked());
     });
+    let open_commands: Rc<dyn Fn()> = Rc::new(move || {
+        quick_open.set(false);
+        shortcuts_open.set(false);
+        command_query.set(String::new());
+        command_open.set(true);
+    });
+    let close_commands: Rc<dyn Fn()> = Rc::new(move || {
+        command_open.set(false);
+        command_query.set(String::new());
+    });
+    let open_settings: Rc<dyn Fn()> = Rc::new(move || {
+        quick_open.set(false);
+        shortcuts_open.set(false);
+        command_open.set(false);
+        settings_query.set(String::new());
+        settings_open.set(true);
+    });
+    let close_settings: Rc<dyn Fn()> = Rc::new(move || {
+        settings_open.set(false);
+        settings_query.set(String::new());
+    });
+
+    // 命令面板目录：只收现有菜单、快捷键和状态栏已能做的动作。
+    let commands: Rc<Vec<PaletteCommand>> = Rc::new(vec![
+        PaletteCommand { label: "新建标签页", shortcut: "⌘T", keywords: "file new tab", run: new_doc.clone() },
+        PaletteCommand { label: "打开…", shortcut: "⌘O", keywords: "file open", run: open_dialog.clone() },
+        PaletteCommand { label: "保存", shortcut: "⌘S", keywords: "file save", run: save.clone() },
+        PaletteCommand { label: "另存为…", shortcut: "⇧⌘S", keywords: "file save as", run: save_as_dialog.clone() },
+        PaletteCommand { label: "重新载入", shortcut: "⇧⌘R", keywords: "file reload", run: reload_doc.clone() },
+        PaletteCommand { label: "关闭标签页", shortcut: "⌘W", keywords: "file close tab", run: close_active_tab.clone() },
+        PaletteCommand { label: "导出 HTML…", shortcut: "", keywords: "export html", run: export_html.clone() },
+        PaletteCommand { label: "导出 PDF…", shortcut: "", keywords: "export pdf", run: export_pdf.clone() },
+        PaletteCommand { label: "导出 Word…", shortcut: "", keywords: "export docx word", run: export_docx.clone() },
+        PaletteCommand { label: "导出 ePub…", shortcut: "", keywords: "export epub", run: export_epub.clone() },
+        PaletteCommand { label: "导出 Typst…", shortcut: "", keywords: "export typst", run: export_typst.clone() },
+        PaletteCommand { label: "打印预览…", shortcut: "", keywords: "print preview", run: print_preview.clone() },
+        PaletteCommand { label: "查找与替换", shortcut: "⌘F", keywords: "find replace search", run: open_find.clone() },
+        PaletteCommand { label: "撤销", shortcut: "⌘Z", keywords: "edit undo", run: undo.clone() },
+        PaletteCommand { label: "重做", shortcut: "⇧⌘Z", keywords: "edit redo", run: redo.clone() },
+        PaletteCommand { label: "全选", shortcut: "⌘A", keywords: "edit select all", run: select_all.clone() },
+        PaletteCommand { label: "粘贴为纯文本", shortcut: "⇧⌘V", keywords: "edit paste plain", run: paste_plain.clone() },
+        PaletteCommand { label: "复制为富文本", shortcut: "⇧⌘K", keywords: "edit copy rich", run: copy_rich.clone() },
+        PaletteCommand { label: "复制为 Markdown", shortcut: "⌥⌘C", keywords: "edit copy markdown", run: copy_markdown.clone() },
+        PaletteCommand { label: "格式化文档", shortcut: "⌥⌘L", keywords: "format document markdown", run: format_document.clone() },
+        PaletteCommand { label: "折叠/展开当前标题", shortcut: "⌥⌘F", keywords: "fold heading callout", run: toggle_fold.clone() },
+        PaletteCommand { label: "后退", shortcut: "⌥←", keywords: "back history navigation", run: history_go_back.clone() },
+        PaletteCommand { label: "前进", shortcut: "⌥→", keywords: "forward history navigation", run: history_go_forward.clone() },
+        PaletteCommand { label: "修复中文加粗", shortcut: "", keywords: "edit repair cjk bold", run: repair_cjk.clone() },
+        PaletteCommand { label: "插入图片…", shortcut: "", keywords: "insert image", run: insert_image.clone() },
+        PaletteCommand { label: "插入表格", shortcut: "", keywords: "insert table", run: insert_table.clone() },
+        PaletteCommand { label: "插入目录", shortcut: "", keywords: "insert toc", run: insert_toc.clone() },
+        PaletteCommand { label: "切换源码模式", shortcut: "⌘/", keywords: "view source markdown", run: toggle_source.clone() },
+        PaletteCommand { label: "分屏预览", shortcut: "", keywords: "view split preview", run: toggle_split.clone() },
+        PaletteCommand { label: "阅读模式", shortcut: "⌘⇧Y", keywords: "view reading", run: toggle_reading.clone() },
+        PaletteCommand { label: "专注模式", shortcut: "⇧⌘F", keywords: "view focus", run: toggle_focus.clone() },
+        PaletteCommand { label: "打字机模式", shortcut: "⇧⌘T", keywords: "view typewriter", run: toggle_typewriter.clone() },
+        PaletteCommand { label: "大纲", shortcut: "⇧⌘1", keywords: "view outline sidebar", run: Rc::new({ let f = toggle_sidebar.clone(); move || f(SidebarKind::Outline) }) },
+        PaletteCommand { label: "最近文件", shortcut: "⇧⌘2", keywords: "view recent sidebar", run: Rc::new({ let f = toggle_sidebar.clone(); move || f(SidebarKind::Recent) }) },
+        PaletteCommand { label: "快速打开", shortcut: "⌘P", keywords: "view quick open recent", run: open_quick.clone() },
+        PaletteCommand { label: "切换行尾符（LF ↔ CRLF）", shortcut: "", keywords: "eol crlf lf line ending", run: toggle_eol.clone() },
+        PaletteCommand { label: "编码：UTF-8", shortcut: "", keywords: "encoding utf8", run: Rc::new({ let f = set_encoding.clone(); move || f(encoding_rs::UTF_8) }) },
+        PaletteCommand { label: "编码：GBK", shortcut: "", keywords: "encoding gbk chinese", run: Rc::new({ let f = set_encoding.clone(); move || f(encoding_rs::GBK) }) },
+        PaletteCommand { label: "AI 写作", shortcut: "⇧⌘A", keywords: "ai writing", run: open_ai.clone() },
+        PaletteCommand { label: "AI 设置…", shortcut: "", keywords: "ai settings", run: open_ai_settings.clone() },
+        PaletteCommand { label: "外观：跟随系统", shortcut: "", keywords: "appearance auto system", run: Rc::new({ let f = set_appearance.clone(); move || f(Appearance::System) }) },
+        PaletteCommand { label: "外观：浅色", shortcut: "", keywords: "appearance light", run: Rc::new({ let f = set_appearance.clone(); move || f(Appearance::Light) }) },
+        PaletteCommand { label: "外观：深色", shortcut: "", keywords: "appearance dark", run: Rc::new({ let f = set_appearance.clone(); move || f(Appearance::Dark) }) },
+        PaletteCommand { label: "配色：钴蓝", shortcut: "", keywords: "theme cobalt blue gmark", run: Rc::new({ let f = set_theme.clone(); move || f("cobalt".into()) }) },
+        PaletteCommand { label: "配色：暖纸", shortcut: "", keywords: "theme warm", run: Rc::new({ let f = set_theme.clone(); move || f("warm".into()) }) },
+        PaletteCommand { label: "配色：石墨", shortcut: "", keywords: "theme graphite", run: Rc::new({ let f = set_theme.clone(); move || f("graphite".into()) }) },
+        PaletteCommand { label: "配色：青瓷", shortcut: "", keywords: "theme celadon", run: Rc::new({ let f = set_theme.clone(); move || f("celadon".into()) }) },
+        PaletteCommand { label: "配色：玫瑰松", shortcut: "", keywords: "theme rose pine", run: Rc::new({ let f = set_theme.clone(); move || f("rose-pine".into()) }) },
+        PaletteCommand { label: "配色：北欧", shortcut: "", keywords: "theme nord", run: Rc::new({ let f = set_theme.clone(); move || f("nord".into()) }) },
+        PaletteCommand { label: "快捷键速查", shortcut: "⇧⌘/", keywords: "help shortcuts", run: toggle_shortcuts.clone() },
+        PaletteCommand { label: "设置…", shortcut: "", keywords: "settings preferences", run: open_settings.clone() },
+    ]);
+
+    // 设置中心目录：分组列出外观、排版、文档、编辑、导出与 AI。
+    let settings_rows: Rc<Vec<SettingRow>> = Rc::new(vec![
+        SettingRow {
+            section: "外观",
+            label: "外观",
+            keywords: "appearance theme system light dark",
+            choices: vec![
+                SettingChoice {
+                    label: "跟随系统",
+                    active: Rc::new(move || appearance_mode.get() == "system"),
+                    run: Rc::new({ let f = set_appearance.clone(); move || f(Appearance::System) }),
+                },
+                SettingChoice {
+                    label: "浅色",
+                    active: Rc::new(move || appearance_mode.get() == "light"),
+                    run: Rc::new({ let f = set_appearance.clone(); move || f(Appearance::Light) }),
+                },
+                SettingChoice {
+                    label: "深色",
+                    active: Rc::new(move || appearance_mode.get() == "dark"),
+                    run: Rc::new({ let f = set_appearance.clone(); move || f(Appearance::Dark) }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "外观",
+            label: "配色",
+            keywords: "theme palette warm graphite celadon rose nord",
+            choices: vec![
+                SettingChoice {
+                    label: "钴蓝",
+                    active: Rc::new(move || theme_name.get() == "cobalt"),
+                    run: Rc::new({ let f = set_theme.clone(); move || f("cobalt".into()) }),
+                },
+                SettingChoice {
+                    label: "暖纸",
+                    active: Rc::new(move || theme_name.get() == "warm"),
+                    run: Rc::new({ let f = set_theme.clone(); move || f("warm".into()) }),
+                },
+                SettingChoice {
+                    label: "石墨",
+                    active: Rc::new(move || theme_name.get() == "graphite"),
+                    run: Rc::new({ let f = set_theme.clone(); move || f("graphite".into()) }),
+                },
+                SettingChoice {
+                    label: "青瓷",
+                    active: Rc::new(move || theme_name.get() == "celadon"),
+                    run: Rc::new({ let f = set_theme.clone(); move || f("celadon".into()) }),
+                },
+                SettingChoice {
+                    label: "玫瑰松",
+                    active: Rc::new(move || theme_name.get() == "rose-pine"),
+                    run: Rc::new({ let f = set_theme.clone(); move || f("rose-pine".into()) }),
+                },
+                SettingChoice {
+                    label: "北欧",
+                    active: Rc::new(move || theme_name.get() == "nord"),
+                    run: Rc::new({ let f = set_theme.clone(); move || f("nord".into()) }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "外观",
+            label: "导入配色",
+            keywords: "import theme json",
+            choices: vec![SettingChoice {
+                label: "选择 JSON…",
+                active: Rc::new(|| false),
+                run: import_theme.clone(),
+            }],
+        },
+        SettingRow {
+            section: "排版",
+            label: "阅读宽度",
+            keywords: "width reading layout",
+            choices: vec![
+                SettingChoice {
+                    label: "窄 620",
+                    active: Rc::new(move || (width.get() - 620.0).abs() < 0.5),
+                    run: Rc::new({ let f = set_width.clone(); move || f(620.0) }),
+                },
+                SettingChoice {
+                    label: "标准 760",
+                    active: Rc::new(move || (width.get() - 760.0).abs() < 0.5),
+                    run: Rc::new({ let f = set_width.clone(); move || f(760.0) }),
+                },
+                SettingChoice {
+                    label: "宽 920",
+                    active: Rc::new(move || (width.get() - 920.0).abs() < 0.5),
+                    run: Rc::new({ let f = set_width.clone(); move || f(920.0) }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "排版",
+            label: "字号",
+            keywords: "font size text",
+            choices: vec![
+                SettingChoice {
+                    label: "小 14",
+                    active: Rc::new(move || (font_size.get() - 14.0).abs() < 0.5),
+                    run: Rc::new({ let f = set_font_size.clone(); move || f(14.0) }),
+                },
+                SettingChoice {
+                    label: "标准 16",
+                    active: Rc::new(move || (font_size.get() - 16.0).abs() < 0.5),
+                    run: Rc::new({ let f = set_font_size.clone(); move || f(16.0) }),
+                },
+                SettingChoice {
+                    label: "大 18",
+                    active: Rc::new(move || (font_size.get() - 18.0).abs() < 0.5),
+                    run: Rc::new({ let f = set_font_size.clone(); move || f(18.0) }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "排版",
+            label: "行距",
+            keywords: "line height spacing",
+            choices: vec![
+                SettingChoice {
+                    label: "紧凑 1.5",
+                    active: Rc::new(move || (line_height.get() - 1.5).abs() < 0.05),
+                    run: Rc::new({ let f = set_line_height.clone(); move || f(1.5) }),
+                },
+                SettingChoice {
+                    label: "标准 1.75",
+                    active: Rc::new(move || (line_height.get() - 1.75).abs() < 0.05),
+                    run: Rc::new({ let f = set_line_height.clone(); move || f(1.75) }),
+                },
+                SettingChoice {
+                    label: "宽松 2.0",
+                    active: Rc::new(move || (line_height.get() - 2.0).abs() < 0.05),
+                    run: Rc::new({ let f = set_line_height.clone(); move || f(2.0) }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "文档",
+            label: "行尾符",
+            keywords: "eol lf crlf line ending",
+            choices: vec![
+                SettingChoice {
+                    label: "LF",
+                    active: Rc::new(move || line_ending.get() == crate::document::Eol::Lf),
+                    run: Rc::new({ let f = set_line_ending.clone(); move || f(crate::document::Eol::Lf) }),
+                },
+                SettingChoice {
+                    label: "CRLF",
+                    active: Rc::new(move || line_ending.get() == crate::document::Eol::Crlf),
+                    run: Rc::new({ let f = set_line_ending.clone(); move || f(crate::document::Eol::Crlf) }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "文档",
+            label: "保存编码",
+            keywords: "encoding utf8 gbk chinese",
+            choices: vec![
+                SettingChoice {
+                    label: "UTF-8",
+                    active: Rc::new(move || encoding.get() == "UTF-8"),
+                    run: Rc::new({ let f = set_encoding.clone(); move || f(encoding_rs::UTF_8) }),
+                },
+                SettingChoice {
+                    label: "GBK",
+                    active: Rc::new(move || encoding.get() == "GBK"),
+                    run: Rc::new({ let f = set_encoding.clone(); move || f(encoding_rs::GBK) }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "编辑",
+            label: "专注模式",
+            keywords: "focus mode view",
+            choices: vec![
+                SettingChoice {
+                    label: "关闭",
+                    active: Rc::new(move || !focus_mode.get()),
+                    run: Rc::new({ let f = toggle_focus.clone(); move || { if focus_mode.get_untracked() { f(); } } }),
+                },
+                SettingChoice {
+                    label: "开启",
+                    active: Rc::new(move || focus_mode.get()),
+                    run: Rc::new({ let f = toggle_focus.clone(); move || { if !focus_mode.get_untracked() { f(); } } }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "编辑",
+            label: "打字机模式",
+            keywords: "typewriter mode view",
+            choices: vec![
+                SettingChoice {
+                    label: "关闭",
+                    active: Rc::new(move || !typewriter.get()),
+                    run: Rc::new({ let f = toggle_typewriter.clone(); move || { if typewriter.get_untracked() { f(); } } }),
+                },
+                SettingChoice {
+                    label: "开启",
+                    active: Rc::new(move || typewriter.get()),
+                    run: Rc::new({ let f = toggle_typewriter.clone(); move || { if !typewriter.get_untracked() { f(); } } }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "导出",
+            label: "PDF 排版模板",
+            keywords: "export pdf template reading print manuscript",
+            choices: vec![
+                SettingChoice {
+                    label: "阅读稿",
+                    active: Rc::new(move || template.get() == crate::export::Template::Reading),
+                    run: Rc::new({ let f = set_template.clone(); move || f(crate::export::Template::Reading) }),
+                },
+                SettingChoice {
+                    label: "打印稿",
+                    active: Rc::new(move || template.get() == crate::export::Template::Print),
+                    run: Rc::new({ let f = set_template.clone(); move || f(crate::export::Template::Print) }),
+                },
+                SettingChoice {
+                    label: "手稿",
+                    active: Rc::new(move || template.get() == crate::export::Template::Manuscript),
+                    run: Rc::new({ let f = set_template.clone(); move || f(crate::export::Template::Manuscript) }),
+                },
+            ],
+        },
+        SettingRow {
+            section: "AI",
+            label: "AI 连接",
+            keywords: "ai provider api key model",
+            choices: vec![SettingChoice {
+                label: "打开 AI 设置…",
+                active: Rc::new(|| false),
+                run: Rc::new({
+                    let open = open_ai_settings.clone();
+                    let close = close_settings.clone();
+                    move || {
+                        close();
+                        open();
+                    }
+                }),
+            }],
+        },
+    ]);
 
     // 文件菜单与快捷键。
     {
@@ -2198,6 +2853,7 @@ pub fn App() -> impl IntoElement {
         let reload_doc = reload_doc.clone();
         let toggle_sidebar = toggle_sidebar.clone();
         let toggle_source = toggle_source.clone();
+        let toggle_split = toggle_split.clone();
         let undo = undo.clone();
         let redo = redo.clone();
         let select_all = select_all.clone();
@@ -2213,10 +2869,19 @@ pub fn App() -> impl IntoElement {
         let open_find = open_find.clone();
         let goto_find = goto_find.clone();
         let open_quick = open_quick.clone();
+        let open_commands = open_commands.clone();
+        let open_settings = open_settings.clone();
+        let set_line_ending = set_line_ending.clone();
+        let set_encoding = set_encoding.clone();
         let start_ai = start_ai.clone();
         let open_ai = open_ai.clone();
         let open_ai_settings = open_ai_settings.clone();
         let repair_cjk = repair_cjk.clone();
+        let copy_markdown = copy_markdown.clone();
+        let format_document = format_document.clone();
+        let toggle_fold = toggle_fold.clone();
+        let history_go_back = history_go_back.clone();
+        let history_go_forward = history_go_forward.clone();
         let paste_plain = paste_plain.clone();
         let insert_toc = insert_toc.clone();
         let insert_image = insert_image.clone();
@@ -2247,6 +2912,40 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("重新载入")
                         .shortcut("mod+shift+r")
                         .on_select(move || reload_doc()),
+                    MenuItem::submenu(
+                        "行尾符",
+                        vec![
+                            MenuItem::new("LF")
+                                .checked(line_ending.get() == crate::document::Eol::Lf)
+                                .on_select({
+                                    let set_line_ending = set_line_ending.clone();
+                                    move || set_line_ending(crate::document::Eol::Lf)
+                                }),
+                            MenuItem::new("CRLF")
+                                .checked(line_ending.get() == crate::document::Eol::Crlf)
+                                .on_select({
+                                    let set_line_ending = set_line_ending.clone();
+                                    move || set_line_ending(crate::document::Eol::Crlf)
+                                }),
+                        ],
+                    ),
+                    MenuItem::submenu(
+                        "文件编码",
+                        vec![
+                            MenuItem::new("UTF-8")
+                                .checked(encoding.get() == "UTF-8")
+                                .on_select({
+                                    let set_encoding = set_encoding.clone();
+                                    move || set_encoding(encoding_rs::UTF_8)
+                                }),
+                            MenuItem::new("GBK")
+                                .checked(encoding.get() == "GBK")
+                                .on_select({
+                                    let set_encoding = set_encoding.clone();
+                                    move || set_encoding(encoding_rs::GBK)
+                                }),
+                        ],
+                    ),
                     MenuItem::separator(),
                     MenuItem::new("保存")
                         .shortcut("mod+s")
@@ -2313,6 +3012,12 @@ pub fn App() -> impl IntoElement {
                             let copy_rich = copy_rich.clone();
                             move || copy_rich()
                         }),
+                    MenuItem::new("复制为 Markdown")
+                        .shortcut("mod+alt+c")
+                        .on_select(move || copy_markdown()),
+                    MenuItem::new("格式化文档")
+                        .shortcut("mod+alt+l")
+                        .on_select(move || format_document()),
                     MenuItem::separator(),
                     MenuItem::new("查找与替换")
                         .shortcut("mod+f")
@@ -2383,12 +3088,18 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("快速打开")
                         .shortcut("mod+p")
                         .on_select(move || open_quick()),
+                    MenuItem::new("命令面板…")
+                        .shortcut("mod+shift+p")
+                        .on_select(move || open_commands()),
                     MenuItem::new("快捷键速查")
                         .shortcut("mod+shift+/")
                         .on_select({
                             let toggle_shortcuts = toggle_shortcuts.clone();
                             move || toggle_shortcuts()
                         }),
+                    MenuItem::new("设置…")
+                        .shortcut("mod+,")
+                        .on_select(move || open_settings()),
                     MenuItem::new("阅读模式")
                         .shortcut("mod+shift+y")
                         .checked(reading.get())
@@ -2399,6 +3110,19 @@ pub fn App() -> impl IntoElement {
                     MenuItem::new("源码模式")
                         .shortcut("mod+/")
                         .on_select(move || toggle_source()),
+                    MenuItem::new("分屏预览")
+                        .shortcut("mod+shift+d")
+                        .checked(source_mode.get() && split_view.get())
+                        .on_select(move || toggle_split()),
+                    MenuItem::new("折叠/展开当前标题")
+                        .shortcut("mod+alt+f")
+                        .on_select(move || toggle_fold()),
+                    MenuItem::new("后退")
+                        .shortcut("alt+left")
+                        .on_select(move || history_go_back()),
+                    MenuItem::new("前进")
+                        .shortcut("alt+right")
+                        .on_select(move || history_go_forward()),
                     MenuItem::new("专注模式")
                         .shortcut("mod+shift+f")
                         .checked(focus_mode.get())
@@ -2479,6 +3203,12 @@ pub fn App() -> impl IntoElement {
                     MenuItem::submenu(
                         "配色",
                         vec![
+                            MenuItem::new("钴蓝")
+                                .checked(theme_name.get() == "cobalt")
+                                .on_select({
+                                    let set_theme = set_theme.clone();
+                                    move || set_theme("cobalt".into())
+                                }),
                             MenuItem::new("暖纸")
                                 .checked(theme_name.get() == "warm")
                                 .on_select({
@@ -2578,13 +3308,25 @@ pub fn App() -> impl IntoElement {
 
     on_key("escape", {
         let close_find = close_find.clone();
+        let close_commands = close_commands.clone();
+        let close_settings = close_settings.clone();
         move |_| {
-            if lightbox.get_untracked().is_some() {
+            if math_edit.get_untracked().is_some() {
+                math_edit.set(None);
+                math_draft.set(String::new());
+            } else if mermaid_view.get_untracked().is_some() {
+                mermaid_view.set(None);
+                mermaid_zoom.set(1.0);
+            } else if lightbox.get_untracked().is_some() {
                 lightbox.set(None);
             } else if slash_open.get_untracked() {
                 close_slash();
             } else if shortcuts_open.get_untracked() {
                 shortcuts_open.set(false);
+            } else if command_open.get_untracked() {
+                close_commands();
+            } else if settings_open.get_untracked() {
+                close_settings();
             } else if quick_open.get_untracked() {
                 quick_open.set(false);
             } else if ai_open.get_untracked() || ai_settings_open.get_untracked() {
@@ -2599,6 +3341,78 @@ pub fn App() -> impl IntoElement {
         let open_quick = open_quick.clone();
         move |_| open_quick()
     });
+    on_key("mod+shift+p", {
+        let open_commands = open_commands.clone();
+        move |_| open_commands()
+    });
+    on_key("mod+,", {
+        let open_settings = open_settings.clone();
+        move |_| open_settings()
+    });
+    on_key("mod+shift+d", {
+        let toggle_split = toggle_split.clone();
+        move |_| toggle_split()
+    });
+    on_key_with(
+        "mod+alt+l",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..KeyOptions::default()
+        },
+        {
+            let format_document = format_document.clone();
+            move |_| format_document()
+        },
+    );
+    on_key_with(
+        "mod+alt+c",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..KeyOptions::default()
+        },
+        {
+            let copy_markdown = copy_markdown.clone();
+            move |_| copy_markdown()
+        },
+    );
+    on_key_with(
+        "mod+alt+f",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..KeyOptions::default()
+        },
+        {
+            let toggle_fold = toggle_fold.clone();
+            move |_| toggle_fold()
+        },
+    );
+    on_key_with(
+        "alt+left",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..KeyOptions::default()
+        },
+        {
+            let history_go_back = history_go_back.clone();
+            move |_| history_go_back()
+        },
+    );
+    on_key_with(
+        "alt+right",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..KeyOptions::default()
+        },
+        {
+            let history_go_forward = history_go_forward.clone();
+            move |_| history_go_forward()
+        },
+    );
     on_key("mod+shift+v", {
         let paste_plain = paste_plain.clone();
         move |_| paste_plain()
@@ -2823,10 +3637,23 @@ pub fn App() -> impl IntoElement {
 
     let on_source_change: Rc<dyn Fn(&SharedString)> = Rc::new({
         let doc = doc.clone();
+        let rebuild_preview = rebuild_preview.clone();
         move |value: &SharedString| {
             doc.borrow_mut().set_source(value.to_string());
             dirty.set(true);
             revision.update(|r| *r += 1);
+            if split_view.get_untracked() {
+                let preview_seq = revision.get_untracked();
+                let rebuild_preview = rebuild_preview.clone();
+                set_timeout(Duration::from_millis(180), move || {
+                    if revision.get_untracked() != preview_seq
+                        || !split_view.get_untracked()
+                    {
+                        return;
+                    }
+                    rebuild_preview();
+                });
+            }
             let seq = revision.get_untracked();
             let doc = doc.clone();
             set_timeout(Duration::from_millis(800), move || {
@@ -2993,6 +3820,23 @@ pub fn App() -> impl IntoElement {
                         })
                         .into_element()
                     }
+                }))
+                .child(dynamic({
+                    let toggle_split = toggle_split.clone();
+                    move || {
+                        if !source_mode.get() {
+                            return view().into_element();
+                        }
+                        let toggle = toggle_split.clone();
+                        icon_toggle(
+                            Icon::Columns,
+                            "分屏",
+                            "源码与预览并排 ⇧⌘D",
+                            move || split_view.get(),
+                            move || toggle(),
+                        )
+                        .into_element()
+                    }
                 })),
         )
         .child(dynamic({
@@ -3151,6 +3995,7 @@ pub fn App() -> impl IntoElement {
                                 current_heading,
                                 open_doc.clone(),
                                 doc.clone(),
+                                navigate.clone(),
                                 close_sidebar.clone(),
                             )
                             .into_element()
@@ -3283,7 +4128,14 @@ pub fn App() -> impl IntoElement {
                                         view()
                                             .w_full()
                                             .h_full()
-                                            .max_w(move || px(width.get()))
+                                            .max_w(move || {
+                                                let base = width.get();
+                                                if source_mode.get() && split_view.get() {
+                                                    px((base * 2.0).max(1100.0))
+                                                } else {
+                                                    px(base)
+                                                }
+                                            })
                                             .child(
                                             dynamic({
                                                 let on_change = on_change.clone();
@@ -3295,6 +4147,7 @@ pub fn App() -> impl IntoElement {
                                                 let format_bubble = format.clone();
                                                 let copy_bubble = copy_rich.clone();
                                                 let message_for_drop = message;
+                                                let preview_doc = preview_doc.clone();
                                                 move || {
                                                     let focus = focus_mode.get();
                                                     let size = font_size.get();
@@ -3303,10 +4156,18 @@ pub fn App() -> impl IntoElement {
                                                     let session = doc_for_selection.borrow().session.clone();
                                                     if source_mode.get() {
                                                         let cb = on_source_change.clone();
-                                                        editor()
+                                                        let source_pane = editor()
                                                             .value(move || Some(source_text.get()))
                                                             .language("markdown")
-                                                            .line_numbers(false)
+                                                            .line_numbers(true)
+                                                            .folding(true)
+                                                            .active_line(true)
+                                                            .indent_guides(true)
+                                                            .fold_ranges(move || {
+                                                                Some(crate::fold::markdown_ranges(
+                                                                    &source_text.get(),
+                                                                ))
+                                                            })
                                                             .soft_wrap(true)
                                                             .bg(move || theme().background)
                                                             .font_size(px(15.0))
@@ -3373,11 +4234,62 @@ pub fn App() -> impl IntoElement {
                                                                 },
                                                             )
                                                             .on_change(
-                                                                move |value: &SharedString| {
-                                                                    cb(value)
+                                                                move |change: &nsh_base::EditorChange| {
+                                                                    cb(&change.value)
                                                                 },
                                                             )
-                                                            .into_element()
+                                                            .into_element();
+                                                        if !split_view.get() {
+                                                            return source_pane;
+                                                        }
+                                                        let preview = dynamic({
+                                                            let preview_doc = preview_doc.clone();
+                                                            move || {
+                                                                let _rev = preview_rev.get();
+                                                                if let Some(error) = preview_error.get() {
+                                                                    return view()
+                                                                        .p(px(16.0))
+                                                                        .child(
+                                                                            text(error)
+                                                                                .text_size(px(12.0))
+                                                                                .text_color(move || {
+                                                                                    theme().destructive
+                                                                                }),
+                                                                        )
+                                                                        .into_element();
+                                                                }
+                                                                let session =
+                                                                    preview_doc.borrow().session.clone();
+                                                                rich_editor()
+                                                                    .editor(session)
+                                                                    .w_full()
+                                                                    .test_id("split-preview")
+                                                                    .editable(false)
+                                                                    .classes(preview_classes(size, leading))
+                                                                    .styles(editor_styles())
+                                                                    .into_element()
+                                                            }
+                                                        });
+                                                        return view()
+                                                            .w_full()
+                                                            .flex_row()
+                                                            .gap(px(16.0))
+                                                            .child(
+                                                                view()
+                                                                    .flex_1()
+                                                                    .min_w(px(0.0))
+                                                                    .child(source_pane),
+                                                            )
+                                                            .child(
+                                                                view()
+                                                                    .flex_1()
+                                                                    .min_w(px(0.0))
+                                                                    .border_l(px(1.0))
+                                                                    .border_color(move || theme().border)
+                                                                    .pl(px(16.0))
+                                                                    .child(preview),
+                                                            )
+                                                            .into_element();
                                                     } else {
                                                         let cb = on_change.clone();
                                                         let open = open_ai.clone();
@@ -3400,6 +4312,7 @@ pub fn App() -> impl IntoElement {
                                                         .editable(!ai_review.get() && !reading.get())
                                                         .focus_mode(Some("deepest".into()))
                                                         .classes(editor_classes(focus, size, leading))
+                                                        .styles(editor_styles())
                                                         // 启动页已经是空状态提示，正文不再重复一遍。
                                                         .placeholder(move || {
                                                             if doc_path.get().is_none() {
@@ -3522,6 +4435,25 @@ pub fn App() -> impl IntoElement {
                                                                     empty: sel.empty,
                                                                     text,
                                                                 });
+                                                                let size = state.doc().content().size();
+                                                                let before = state.doc().text_between(
+                                                                    0,
+                                                                    from.min(size),
+                                                                    Some("\n"),
+                                                                    Some("\n"),
+                                                                );
+                                                                cursor_line.set(
+                                                                    before.matches('\n').count() + 1,
+                                                                );
+                                                                cursor_column.set(
+                                                                    before
+                                                                        .rsplit('\n')
+                                                                        .next()
+                                                                        .unwrap_or("")
+                                                                        .chars()
+                                                                        .count()
+                                                                        + 1,
+                                                                );
                                                                 update_heading();
                                                                 let scroll_for_selection = scroll_for_selection.clone();
                                                                 set_timeout(Duration::from_millis(16), move || {
@@ -3677,6 +4609,20 @@ pub fn App() -> impl IntoElement {
                         .child(text(move || {
                             format!("{}:{}", cursor_line.get(), cursor_column.get())
                         }))
+                        .child(status_separator())
+                        .child(
+                            text(move || line_ending.get().label())
+                                .tooltip(hint_bubble(move || {
+                                    "当前行尾符；文件菜单可切换 LF / CRLF".to_string()
+                                })),
+                        )
+                        .child(status_separator())
+                        .child(
+                            text(move || encoding.get().to_string())
+                                .tooltip(hint_bubble(move || {
+                                    "保存编码；文件菜单可切换 UTF-8 / GBK".to_string()
+                                })),
+                        )
                         .child(dynamic(move || {
                             let selected = selection.get();
                             if selected.empty {
@@ -4242,6 +5188,436 @@ pub fn App() -> impl IntoElement {
                     .into_element()
             }
         }))
+        .child(dynamic({
+            let commands = commands.clone();
+            let close = close_commands.clone();
+            move || {
+                if !command_open.get() {
+                    return view().into_element();
+                }
+                let run_first: Rc<dyn Fn()> = {
+                    let commands = commands.clone();
+                    let close = close.clone();
+                    Rc::new(move || {
+                        let query = command_query.get_untracked().trim().to_lowercase();
+                        let first = commands
+                            .iter()
+                            .find(|command| palette_matches(command, &query))
+                            .map(|command| command.run.clone());
+                        close();
+                        if let Some(run) = first {
+                            run();
+                        }
+                    })
+                };
+                let submit = run_first.clone();
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .bg(move || theme().background.opacity(0.55))
+                    .flex_col()
+                    .items_center()
+                    .pt(px(80.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(560.0))
+                            .flex_col()
+                            .rounded(px(10.0))
+                            .bg(move || theme().popover)
+                            .border(px(1.0))
+                            .border_color(move || theme().border)
+                            .shadow_lg()
+                            .overflow_hidden()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .border_b(px(1.0))
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        input()
+                                            .auto_focus(true)
+                                            .value(move || command_query.get())
+                                            .placeholder("输入命令名称或关键词…")
+                                            .test_id("命令面板输入")
+                                            .h(px(28.0))
+                                            .flex_1()
+                                            .on_change(move |text: &str| {
+                                                command_query.set(text.to_string());
+                                            })
+                                            .on_submit(move |_: &str| submit()),
+                                    )
+                                    .child(bar_button("关闭", {
+                                        let close = close.clone();
+                                        move || close()
+                                    })),
+                            )
+                            .child(dynamic({
+                                let commands = commands.clone();
+                                let close = close.clone();
+                                move || {
+                                    let query = command_query.get().trim().to_lowercase();
+                                    let matches = commands
+                                        .iter()
+                                        .filter(|command| palette_matches(command, &query))
+                                        .take(12)
+                                        .collect::<Vec<_>>();
+                                    if matches.is_empty() {
+                                        return view()
+                                            .p(px(12.0))
+                                            .child(
+                                                text("没有匹配的命令")
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().muted_foreground),
+                                            )
+                                            .into_element();
+                                    }
+                                    let rows = matches
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(index, command)| {
+                                            let run = command.run.clone();
+                                            let close = close.clone();
+                                            let label = command.label;
+                                            let shortcut = command.shortcut;
+                                            let selected = index == 0;
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(16.0))
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(5.0))
+                                                .role(AccessibilityRole::Option)
+                                                .accessibility_state(move || {
+                                                    AccessibilityState {
+                                                        selected,
+                                                        ..AccessibilityState::default()
+                                                    }
+                                                })
+                                                .hover(|style| style.bg(move || theme().accent))
+                                                .on_press(move || {
+                                                    close();
+                                                    run();
+                                                })
+                                                .child(
+                                                    text(label)
+                                                        .text_size(px(12.0))
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                                .child(
+                                                    text(shortcut)
+                                                        .text_size(px(10.0))
+                                                        .text_color(move || theme().muted_foreground),
+                                                )
+                                        })
+                                        .collect::<Vec<_>>();
+                                    view()
+                                        .p(px(6.0))
+                                        .flex_col()
+                                        .role(AccessibilityRole::Listbox)
+                                        .children(rows)
+                                        .into_element()
+                                }
+                            })),
+                    )
+                    .into_element()
+            }
+        }))
+        .child(dynamic({
+            let rows = settings_rows.clone();
+            let close = close_settings.clone();
+            move || {
+                if !settings_open.get() {
+                    return view().into_element();
+                }
+                let body = dynamic({
+                    let rows = rows.clone();
+                    move || settings_body(&rows, settings_query.get().trim())
+                });
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .bg(move || theme().background.opacity(0.55))
+                    .flex_col()
+                    .items_center()
+                    .pt(px(70.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(620.0))
+                            .flex_col()
+                            .rounded(px(10.0))
+                            .bg(move || theme().popover)
+                            .border(px(1.0))
+                            .border_color(move || theme().border)
+                            .shadow_lg()
+                            .overflow_hidden()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .border_b(px(1.0))
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        text("设置")
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(
+                                        input()
+                                            .auto_focus(true)
+                                            .value(move || settings_query.get())
+                                            .placeholder("搜索设置项…")
+                                            .test_id("设置搜索")
+                                            .h(px(28.0))
+                                            .flex_1()
+                                            .on_change(move |value: &str| {
+                                                settings_query.set(value.to_string());
+                                            }),
+                                    )
+                                    .child(bar_button("关闭", {
+                                        let close = close.clone();
+                                        move || close()
+                                    })),
+                            )
+                            .child(body),
+                    )
+                    .into_element()
+            }
+        }))
+        .child(dynamic({
+            let doc = doc.clone();
+            let refresh = refresh.clone();
+            move || {
+                let Some(target) = math_edit.get() else {
+                    return view().into_element();
+                };
+                let pos = target.pos;
+                let display = target.display;
+                let close_math: Rc<dyn Fn()> = Rc::new(move || {
+                    math_edit.set(None);
+                    math_draft.set(String::new());
+                });
+                let save: Rc<dyn Fn()> = {
+                    let doc = doc.clone();
+                    let refresh = refresh.clone();
+                    let close_math = close_math.clone();
+                    Rc::new(move || {
+                        if source_mode.get_untracked() {
+                            message.set(Some("分屏预览只读；请在源码里修改公式".into()));
+                            close_math();
+                            return;
+                        }
+                        let tex = math_draft.get_untracked();
+                        match doc
+                            .borrow_mut()
+                            .set_node_attr(pos, "tex", serde_json::json!(tex))
+                        {
+                            Ok(()) => {
+                                close_math();
+                                refresh();
+                            }
+                            Err(error) => message.set(Some(error)),
+                        }
+                    })
+                };
+                let submit = save.clone();
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .bg(move || theme().background.opacity(0.55))
+                    .flex_col()
+                    .items_center()
+                    .pt(px(90.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(560.0))
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(14.0))
+                            .rounded(px(10.0))
+                            .bg(move || theme().popover)
+                            .border(px(1.0))
+                            .border_color(move || theme().border)
+                            .shadow_lg()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        text("编辑公式")
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(bar_button("取消", {
+                                        let close_math = close_math.clone();
+                                        move || close_math()
+                                    })),
+                            )
+                            .child(
+                                input()
+                                    .auto_focus(true)
+                                    .test_id("math-editor-input")
+                                    .value(move || math_draft.get())
+                                    .placeholder("输入 LaTeX 公式…")
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .border(px(1.0))
+                                    .border_color(move || theme().input)
+                                    .bg(move || theme().background)
+                                    .on_change(move |value: &str| {
+                                        math_draft.set(value.to_string());
+                                    })
+                                    .on_submit(move |_: &str| submit()),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .min_h(px(72.0))
+                                    .p(px(10.0))
+                                    .rounded(px(6.0))
+                                    .border(px(1.0))
+                                    .border_color(move || theme().border)
+                                    .bg(move || theme().background)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(dynamic(move || {
+                                        let draft = math_draft.get();
+                                        if draft.trim().is_empty() {
+                                            return text("预览")
+                                                .text_size(px(12.0))
+                                                .text_color(move || theme().muted_foreground)
+                                                .into_element();
+                                        }
+                                        match crate::math_render::formula(&draft, display, 20.0) {
+                                            Some(formula) => formula,
+                                            None => text("LaTeX 语法无法排版")
+                                                .text_size(px(12.0))
+                                                .text_color(move || theme().destructive)
+                                                .into_element(),
+                                        }
+                                    })),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .child(bar_button("保存", {
+                                        let save = save.clone();
+                                        move || save()
+                                    })),
+                            ),
+                    )
+                    .into_element()
+            }
+        }))
+        .child(dynamic(move || {
+            let Some(source) = mermaid_view.get() else {
+                return view().into_element();
+            };
+            let close = move || {
+                mermaid_view.set(None);
+                mermaid_zoom.set(1.0);
+            };
+            let zoom = mermaid_zoom.get();
+            let body: AnyElement = match crate::mermaid::render_svg(&source) {
+                Ok(svg) => nsh_core::element::svg(
+                    nsh_core::element::ImageSrc::svg_markup(&svg),
+                )
+                .w(px((760.0 * zoom).max(240.0)))
+                .into_element(),
+                Err(error) => text(format!("Mermaid 渲染失败：{error}"))
+                    .text_size(px(13.0))
+                    .text_color(move || theme().destructive)
+                    .into_element(),
+            };
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .bg(move || theme().background.opacity(0.96))
+                .flex_col()
+                .child(
+                    view()
+                        .h(px(40.0))
+                        .px(px(12.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .border_b(px(1.0))
+                        .border_color(move || theme().border)
+                        .child(
+                            text("Mermaid 图表")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(bar_button("缩小", {
+                                    move || {
+                                        let next = (mermaid_zoom.get_untracked() - 0.25).max(0.5);
+                                        mermaid_zoom.set(next);
+                                    }
+                                }))
+                                .child(
+                                    text(format!("{}%", (zoom * 100.0).round() as i32))
+                                        .text_size(px(11.0))
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(bar_button("放大", {
+                                    move || {
+                                        let next = (mermaid_zoom.get_untracked() + 0.25).min(3.0);
+                                        mermaid_zoom.set(next);
+                                    }
+                                }))
+                                .child(bar_button("重置", {
+                                    move || mermaid_zoom.set(1.0)
+                                }))
+                                .child(bar_button("关闭", {
+                                    let close = close.clone();
+                                    move || close()
+                                })),
+                        ),
+                )
+                .child(
+                    scroll().size_full().child(
+                        scroll().horizontal().child(
+                            view()
+                                .p(px(24.0))
+                                .child(body),
+                        ),
+                    ),
+                )
+                .into_element()
+        }))
         .child(dynamic(move || {
             let Some(src) = lightbox.get() else {
                 return view().into_element();
@@ -4482,6 +5858,8 @@ fn tab_label(path: Option<&Path>) -> String {
 
 fn apply_theme(name: &str) -> bool {
     let json = match name {
+        "warm" => include_str!("../themes/warm.json"),
+        "cobalt" => include_str!("../theme.json"),
         "graphite" => include_str!("../themes/graphite.json"),
         "celadon" => include_str!("../themes/celadon.json"),
         "rose-pine" => include_str!("../themes/rose-pine.json"),
@@ -5103,6 +6481,8 @@ fn shortcut_sheet() -> impl IntoElement {
                 ("撤销", "⌘Z"),
                 ("重做", "⇧⌘Z"),
                 ("粘贴为纯文本", "⇧⌘V"),
+                ("复制为 Markdown", "⌥⌘C"),
+                ("格式化文档", "⌥⌘L"),
                 ("全选", "⌘A"),
                 ("修复中文加粗", "无"),
             ],
@@ -5114,6 +6494,8 @@ fn shortcut_sheet() -> impl IntoElement {
                 ("查找下一个", "⌘G"),
                 ("查找上一个", "⇧⌘G"),
                 ("快速打开", "⌘P"),
+                ("命令面板", "⇧⌘P"),
+                ("后退 / 前进", "⌥← / ⌥→"),
                 ("大纲", "⇧⌘1"),
                 ("最近文件", "⇧⌘2"),
             ],
@@ -5122,6 +6504,8 @@ fn shortcut_sheet() -> impl IntoElement {
             "视图与排版",
             &[
                 ("源码模式", "⌘/"),
+                ("分屏预览", "⇧⌘D"),
+                ("折叠当前标题", "⌥⌘F"),
                 ("专注模式", "⇧⌘F"),
                 ("打字机模式", "⇧⌘T"),
                 ("快捷键速查", "⇧⌘/"),
@@ -5310,7 +6694,8 @@ fn sidebar_view(
     doc_path: Signal<Option<PathBuf>>,
     current_heading: Signal<Option<usize>>,
     open_doc: Rc<dyn Fn(PathBuf)>,
-    document: Rc<RefCell<Document>>,
+    _document: Rc<RefCell<Document>>,
+    jump: Rc<dyn Fn(usize)>,
     close: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let doc = doc_path;
@@ -5326,7 +6711,7 @@ fn sidebar_view(
                 let indent = px(6.0 + f32::from(item.level.saturating_sub(1)) * 12.0);
                 let text_value = item.text.clone();
                 let pos = item.pos;
-                let document = document.clone();
+                let jump = jump.clone();
                 view()
                     .w_full()
                     .pl(indent)
@@ -5342,7 +6727,13 @@ fn sidebar_view(
                     })
                     .hover(|s| s.bg(move || theme().accent))
                     .tooltip(hint_bubble(SharedString::from(text_value.clone())))
-                    .on_press(move || document.borrow().goto(pos))
+                    .role(AccessibilityRole::Option)
+                    .test_id("outline-item")
+                    .accessibility_state(move || AccessibilityState {
+                        selected: current_heading.get() == Some(index),
+                        ..AccessibilityState::default()
+                    })
+                    .on_press(move || jump(pos))
                     .child(
                         text(text_value)
                             .text_size(px(12.5))
@@ -5609,6 +7000,136 @@ fn running_tests() -> bool {
         .collect();
     parts.iter().any(|part| part == "target")
         && parts.iter().any(|part| part == "deps" || part == "build")
+}
+
+fn settings_body(rows: &[SettingRow], query: &str) -> AnyElement {
+    let query = query.to_lowercase();
+    let filtered = rows
+        .iter()
+        .filter(|row| settings_row_matches(row, &query))
+        .collect::<Vec<_>>();
+    if filtered.is_empty() {
+        view()
+            .p(px(12.0))
+            .child(
+                text("没有匹配的设置")
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+            )
+            .into_element()
+    } else {
+        let mut children: Vec<AnyElement> = Vec::new();
+        let mut section = "";
+        for row in filtered {
+            if row.section != section {
+                section = row.section;
+                children.push(
+                    text(section)
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground)
+                        .into_element(),
+                );
+            }
+            let choices = row
+                .choices
+                .iter()
+                .map(|choice| {
+                    let active = choice.active.clone();
+                    let active_bg = choice.active.clone();
+                    let run = choice.run.clone();
+                    let label = choice.label;
+                    button()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .border(px(1.0))
+                        .border_color(move || {
+                            if active() {
+                                theme().foreground
+                            } else {
+                                theme().border
+                            }
+                        })
+                        .bg(move || {
+                            if active_bg() {
+                                theme().accent
+                            } else {
+                                theme().background
+                            }
+                        })
+                        .on_press(move || run())
+                        .child(
+                            text(label)
+                                .text_size(px(11.0))
+                                .text_color(move || theme().foreground),
+                        )
+                        .into_element()
+                })
+                .collect::<Vec<_>>();
+            children.push(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .child(
+                        text(row.label)
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(choices),
+                    )
+                    .into_element(),
+            );
+        }
+        scroll()
+            .max_h(px(420.0))
+            .child(view().p(px(6.0)).flex_col().gap(px(2.0)).children(children))
+            .into_element()
+    }
+}
+
+fn settings_row_matches(row: &SettingRow, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let haystack = format!("{} {} {}", row.section, row.label, row.keywords).to_lowercase();
+    query.split_whitespace().all(|word| haystack.contains(word))
+}
+
+fn palette_matches(command: &PaletteCommand, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let haystack = format!("{} {}", command.label, command.keywords).to_lowercase();
+    query.split_whitespace().all(|word| haystack.contains(word))
+}
+
+/// 表格表头吸顶：表头单元格随外层滚动视口粘在顶部。
+fn editor_styles() -> RichEditorStyles {
+    let mut styles = RichEditorStyles::default();
+    let mut nodes = BTreeMap::new();
+    let mut style = nsh_core::Style::default();
+    let mut patch = nsh_core::StylePatch::default();
+    let _ = patch.set(&mut style, "position", nsh_core::StyleValue::Str("sticky"));
+    let _ = patch.set(&mut style, "top", nsh_core::StyleValue::Number(0.0));
+    let _ = patch.set(&mut style, "zIndex", nsh_core::StyleValue::Number(2.0));
+    nodes.insert("tableHeader".into(), patch.into());
+    styles.nodes = Some(PartStyles(nodes));
+    styles
+}
+
+fn preview_classes(font_size: f32, line_height: f32) -> RichEditorClasses {
+    let mut classes = editor_classes(true, font_size, line_height);
+    classes.content = Some("px-4 py-6".into());
+    classes
 }
 
 fn source_editor_classes() -> EditorClasses {

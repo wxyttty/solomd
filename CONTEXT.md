@@ -21,7 +21,7 @@
 | 本机密钥 | AI API key 存在 `settings.json` 的 `ai.api_key`，文件权限 0600；不用系统钥匙串 |
 | 设置 | `~/Library/Application Support/solomd/settings.json`；最近文件、阅读宽度、外观、AI 连接信息 |
 | 专注模式 | 只让当前块保持不透明，其余块降低透明度的排版模式 |
-| NSH | Longbridge 的 Native Shell，Rust 原生 UI 框架；本产品固定 0.11.1 |
+| NSH | Longbridge 的 Native Shell，Rust 原生 UI 框架；本产品固定 0.12.0 |
 | RichEditor | NSH 的 ProseMirror/Tiptap 风格富文本编辑器；文档、选区、事务、插件都在 Rust 中 |
 | EditorSession | RichEditor 的共享会话句柄；视图和业务代码通过它读写同一个文档 |
 | ExtensionManager | 把 starter kit 与 table kit 解析成 schema、插件和命令表的对象 |
@@ -61,7 +61,22 @@
 | 图片 src 解析 | 富文本图片 NodeView 解码 `file://` 本地地址、`%XX` 百分号编码与 `localhost/`；其他 src 原样交给 NSH |
 | 脚注引用/定义 | `[^id]` → `footnoteRef`，`[^id]: text` 摘出后追加为 `footnoteDef`；保存还原 |
 | 导入配色 | 读取 NSH 主题 JSON，经 `tokens_of` 校验后 `set_tokens`，原文存入 settings |
+| 钴蓝（cobalt） | 默认配色；浅色宣纸白配钴蓝强调，深色蓝灰石面配天蓝强调；配色映射参考 Gmark 默认主题 |
 | 打印预览 | 用转换器 + typst 生成临时 PDF，再 `open_path` 交给系统查看器 |
 | 代码块复制 | 自定义 codeBlock NodeView 的复制按钮，把 node.text_content 写入剪贴板 |
 | 图片 lightbox | 自定义 image NodeView 点击后把 src 写入 lightbox 信号，全屏浮层显示 |
 | AI 复核块 | 文档内的 aiReview atom 节点，并排显示原文与 AI 建议；接受替换，拒绝恢复原文 |
+| 命令面板 | `⇧⌘P` 浮层；按标签与英文关键词过滤已有动作（菜单、视图、导出、AI、设置），回车执行第一项 |
+| 设置中心 | `⌘,` 浮层；按分组列出外观、排版、文档、编辑、导出与 AI 的互斥选项，顶部可搜索 |
+| 分屏预览 | 源码模式下的左右并排视图：左侧源码编辑器，右侧只读 RichEditor 预览，改动 180ms 防抖重建 |
+| 行尾符切换 | 状态栏显示当前 LF / CRLF；文件菜单、命令面板与设置中心可显式切换，保存按新行尾符写盘 |
+| 保存编码 | 磁盘文件的编码；UTF-8 直接采用，否则用 chardetng 探测（如 GBK）；保存按原编码写回，可在菜单或设置里切换 |
+| 源码折叠 | `fold.rs` 把 front matter、标题层级、围栏代码块与 Callout 换算成 Editor 的 fold_ranges |
+| 公式编辑弹窗 | 点击块级公式打开，输入 TeX 时实时排版预览，保存通过 set_node_attr 写回节点 |
+| Mermaid 检视 | 点击 Mermaid 图表打开的全屏浮层，显示矢量图，支持 50%–300% 缩放与重置 |
+| 富文本折叠 | rich_fold 插件记录折叠的标题/Callout 位置；节点装饰 display:none 隐藏内容，装饰视图渲染折叠箭头按钮；状态不进文档 |
+| 导航历史 | 记录大纲、目录、查找跳转前的标签、路径、选区位置、模式与源码行号；⌥← / ⌥→ 后退/前进 |
+| 表格增强 | table kit 开启 fullWidth，宽列自动折行并铺满阅读栏；表头单元格样式 sticky top 0；行列可拖动调整 |
+| 自动配对 | rich_autopair 插件处理 `()[]{}` 输入与右括号跳过；源码模式沿用编辑器语言自带的括号/引号/反引号配对 |
+| 格式化文档 | `format_markdown` 用解析+规范序列化重写当前 Markdown；主要在源码模式生效（富文本保存本身已规范化） |
+| 复制为 Markdown | 选区按 Markdown 序列化后写入剪贴板纯文本 |

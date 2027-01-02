@@ -57,6 +57,9 @@ pub struct Settings {
     pub appearance: String,
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 主题默认值版本：v2 起默认钴蓝，旧配置里保存的旧默认暖纸一次性迁移。
+    #[serde(default)]
+    pub theme_version: u8,
     #[serde(default)]
     pub theme_json: Option<String>,
     /// PDF 排版模板的 key：reading / print / manuscript。
@@ -79,7 +82,7 @@ fn default_line_height() -> f32 {
 }
 
 fn default_theme() -> String {
-    "warm".into()
+    "cobalt".into()
 }
 
 fn default_appearance() -> String {
@@ -104,6 +107,7 @@ impl Default for Settings {
             typewriter: false,
             appearance: default_appearance(),
             theme: default_theme(),
+            theme_version: 2,
             theme_json: None,
             pdf_template: default_pdf_template(),
             ai: AiSettings::default(),
@@ -124,6 +128,10 @@ impl Settings {
             return Self::default();
         };
         let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if settings.theme_version < 2 && settings.theme == "warm" {
+            settings.theme = default_theme();
+        }
+        settings.theme_version = 2;
         settings.recent.retain(|p| Path::new(p).is_file());
         settings.recent.truncate(MAX_RECENT);
         settings

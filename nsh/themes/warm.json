@@ -1,0 +1,49 @@
+{
+  "cssVars": {
+    "theme": {
+      "radius": "0.55rem",
+      "font-sans": "ui-sans-serif, -apple-system, BlinkMacSystemFont, \"PingFang SC\", \"Hiragino Sans GB\", \"Microsoft YaHei\", sans-serif",
+      "font-mono": "\"SF Mono\", ui-monospace, Menlo, Consolas, monospace"
+    },
+    "light": {
+      "background": "#fbfaf7",
+      "foreground": "#25231f",
+      "card": "#f5f2ec",
+      "card-foreground": "#25231f",
+      "popover": "#fffdfa",
+      "popover-foreground": "#25231f",
+      "primary": "#b85f38",
+      "primary-foreground": "#fffaf5",
+      "secondary": "#efe9e0",
+      "secondary-foreground": "#3b3731",
+      "muted": "#f1ece4",
+      "muted-foreground": "#857d72",
+      "accent": "#f0e6d9",
+      "accent-foreground": "#2b2723",
+      "destructive": "#b3402f",
+      "border": "#e5ded3",
+      "input": "#ddd4c7",
+      "ring": "#b85f38"
+    },
+    "dark": {
+      "background": "#1b1916",
+      "foreground": "#e9e3d8",
+      "card": "#24211d",
+      "card-foreground": "#e9e3d8",
+      "popover": "#2a2621",
+      "popover-foreground": "#f1ebe1",
+      "primary": "#e08a5f",
+      "primary-foreground": "#231d17",
+      "secondary": "#332e28",
+      "secondary-foreground": "#e9e3d8",
+      "muted": "#2b2722",
+      "muted-foreground": "#a79e91",
+      "accent": "#3a332b",
+      "accent-foreground": "#f3ede3",
+      "destructive": "#e06c5a",
+      "border": "#3a342d",
+      "input": "#453e35",
+      "ring": "#e08a5f"
+    }
+  }
+}

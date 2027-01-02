@@ -7,9 +7,21 @@ use nsh_base::rich_editor::{
     state::TextSelection,
     view::{NodeView, NodeViewCx},
 };
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use nsh_base::theme;
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
+
+thread_local! {
+    static JUMP: RefCell<Option<Rc<dyn Fn(usize)>>> = const { RefCell::new(None) };
+}
+
+/// 安装目录点击的跳转钩子；由应用层接管以记录导航历史。
+pub fn install_jump(hook: Rc<dyn Fn(usize)>) {
+    JUMP.with_borrow_mut(|slot| *slot = Some(hook));
+}
 
 const NODE: &str = "toc";
 
@@ -45,6 +57,10 @@ impl NodeView for TocView {
                         .rounded(px(4.0))
                         .hover(|style| style.bg(move || theme().accent))
                         .on_press(move || {
+                            if let Some(hook) = JUMP.with_borrow(|slot| slot.clone()) {
+                                hook(pos);
+                                return;
+                            }
                             let state = session.state();
                             let mut tr = state.tr();
                             tr.set_selection(TextSelection::create(state.doc(), pos, Some(pos)));

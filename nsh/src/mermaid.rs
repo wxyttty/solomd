@@ -3,6 +3,7 @@
 //! 磁盘上仍是标准 ```mermaid 围栏；进入编辑器时转成 `mermaid` 节点，保存时转回
 //! 代码围栏。atom 节点不能直接编辑，改图请用源码模式（⌘/）。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -19,6 +20,22 @@ use merman::{MermaidConfig, OperationControl, Renderer, SvgRequest};
 use serde_json::{Value, json};
 
 const NODE: &str = "mermaid";
+
+thread_local! {
+    static VIEWER: RefCell<Option<Signal<Option<String>>>> = const { RefCell::new(None) };
+}
+
+pub fn install_viewer(signal: Signal<Option<String>>) {
+    VIEWER.with_borrow_mut(|slot| *slot = Some(signal));
+}
+
+fn open_viewer(source: String) {
+    VIEWER.with_borrow(|slot| {
+        if let Some(signal) = slot {
+            signal.set(Some(source));
+        }
+    });
+}
 
 pub fn extension() -> Extension {
     let mut spec = NodeSpec::default();
@@ -55,7 +72,7 @@ fn renderer() -> &'static Renderer {
     })
 }
 
-fn render_svg(source: &str) -> Result<String, String> {
+pub(crate) fn render_svg(source: &str) -> Result<String, String> {
     static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(svg) = cache
@@ -84,16 +101,22 @@ impl NodeView for MermaidView {
             .attrs()
             .get("source")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        match render_svg(source) {
-            Ok(svg) => view()
-                .w_full()
-                .my(px(8.0))
-                .p(px(12.0))
-                .rounded(px(8.0))
-                .bg(white())
-                .child(nsh_core::element::svg(ImageSrc::svg_markup(&svg)).w_full())
-                .into_element(),
+            .unwrap_or("")
+            .to_string();
+        match render_svg(&source) {
+            Ok(svg) => {
+                let click_source = source.clone();
+                view()
+                    .w_full()
+                    .my(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(white())
+                    .cursor_pointer()
+                    .on_press(move || open_viewer(click_source.clone()))
+                    .child(nsh_core::element::svg(ImageSrc::svg_markup(&svg)).w_full())
+                    .into_element()
+            }
             Err(error) => view()
                 .w_full()
                 .my(px(8.0))

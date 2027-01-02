@@ -1,6 +1,7 @@
 //! `$...$` 与 `$$...$$`：解析成自定义 atom 节点，用 RaTeX 画成 canvas；
 //! 保存时还原成 TeX 源码。编辑公式请用源码模式（⌘/）。
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nsh_base::rich_editor::{
@@ -12,6 +13,32 @@ use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
 static BASE_SIZE: AtomicU32 = AtomicU32::new(18.0f32.to_bits());
+
+/// 块级公式点击后的就地编辑目标：节点位置、TeX 与是否独立成行。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MathEditTarget {
+    pub pos: usize,
+    pub tex: String,
+    pub display: bool,
+}
+
+thread_local! {
+    static EDITOR: RefCell<Option<(Signal<Option<MathEditTarget>>, Signal<String>)>> =
+        const { RefCell::new(None) };
+}
+
+pub fn install_editor(signal: Signal<Option<MathEditTarget>>, draft: Signal<String>) {
+    EDITOR.with_borrow_mut(|slot| *slot = Some((signal, draft)));
+}
+
+fn open_editor(target: MathEditTarget) {
+    EDITOR.with_borrow(|slot| {
+        if let Some((signal, draft)) = slot {
+            draft.set(target.tex.clone());
+            signal.set(Some(target));
+        }
+    });
+}
 
 pub fn set_base_size(size: f32) {
     BASE_SIZE.store(size.to_bits(), Ordering::Relaxed);
@@ -55,25 +82,27 @@ pub struct MathInlineView;
 pub struct MathBlockView;
 
 impl NodeView for MathInlineView {
-    fn create(&self, _cx: &NodeViewCx, node: &Node) -> AnyElement {
-        math_element(node, false)
+    fn create(&self, cx: &NodeViewCx, _node: &Node) -> AnyElement {
+        math_element(cx.node(), false, None)
     }
 }
 
 impl NodeView for MathBlockView {
-    fn create(&self, _cx: &NodeViewCx, node: &Node) -> AnyElement {
-        math_element(node, true)
+    fn create(&self, cx: &NodeViewCx, _node: &Node) -> AnyElement {
+        math_element(cx.node(), true, cx.pos())
     }
 }
 
-fn math_element(node: &Node, display: bool) -> AnyElement {
+fn math_element(node: ReadSignal<Node>, display: bool, pos: Option<usize>) -> AnyElement {
     let tex = node
+        .get_untracked()
         .attrs()
         .get("tex")
         .and_then(Value::as_str)
-        .unwrap_or("");
-    if let Some(formula) = crate::math_render::formula(
-        tex,
+        .unwrap_or("")
+        .to_string();
+    let rendered: AnyElement = if let Some(formula) = crate::math_render::formula(
+        &tex,
         display,
         if display {
             base_size() * 1.25
@@ -81,27 +110,44 @@ fn math_element(node: &Node, display: bool) -> AnyElement {
             base_size()
         },
     ) {
-        return if display {
-            view()
-                .w_full()
-                .my(px(8.0))
-                .items_center()
-                .test_id("math-block")
-                .child(formula)
-                .into_element()
-        } else {
-            formula
-        };
-    }
-    let source = if display {
-        format!("$${tex}$$")
+        formula
     } else {
-        format!("${tex}$")
+        let source = if display {
+            format!("$${tex}$$")
+        } else {
+            format!("${tex}$")
+        };
+        text(source)
+            .font_family("SF Mono, ui-monospace, Menlo, monospace")
+            .text_size(px(13.0))
+            .text_color(move || nsh_base::theme().destructive)
+            .into_element()
     };
-    text(source)
-        .font_family("SF Mono, ui-monospace, Menlo, monospace")
-        .text_size(px(13.0))
-        .text_color(move || nsh_base::theme().destructive)
+    if !display {
+        return rendered;
+    }
+    view()
+        .w_full()
+        .my(px(8.0))
+        .items_center()
+        .test_id("math-block")
+        .cursor_pointer()
+        .on_press(move || {
+            let Some(pos) = pos else { return };
+            let tex = node
+                .get_untracked()
+                .attrs()
+                .get("tex")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            open_editor(MathEditTarget {
+                pos,
+                tex,
+                display: true,
+            });
+        })
+        .child(rendered)
         .into_element()
 }
 

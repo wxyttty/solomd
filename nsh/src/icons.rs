@@ -59,6 +59,8 @@ pub enum Icon {
     Book,
     /// 复制为富文本。
     Copy,
+    /// 分屏预览。
+    Columns,
 }
 
 /// 图标的内联 SVG 源码；描边 1.75，圆头圆角，与文字一样粗细的观感。
@@ -124,6 +126,9 @@ fn markup(icon: Icon) -> &'static str {
         }
         Icon::Copy => {
             r#"<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#
+        }
+        Icon::Columns => {
+            r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>"#
         }
     }
 }

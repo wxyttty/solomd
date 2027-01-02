@@ -159,6 +159,13 @@ impl Eol {
             Self::Crlf => lf.replace('\n', "\r\n"),
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::Crlf => "CRLF",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -193,6 +200,8 @@ pub struct Document {
     /// 原样保留的引用式链接定义行（写盘时附在正文后）。
     link_defs: Vec<String>,
     eol: Eol,
+    /// 磁盘文件的原编码：默认 UTF-8；打开 GBK 等文件时保留原编码写回。
+    encoding: &'static encoding_rs::Encoding,
     disk_stamp: Option<DiskStamp>,
     schema: Schema,
     plugins: Vec<Plugin>,
@@ -202,8 +211,9 @@ pub struct Document {
 impl Document {
     pub fn new() -> Self {
         let mut extensions = vec![
-            kit::starter_kit(),
-            kit::table_kit(),
+            // NSH 0.12 默认把图片当块节点；保持 0.11 的行内图片，避免打开旧文档时拆段或丢链接。
+            kit::starter_kit().configure(serde_json::json!({ "image": { "inline": true } })),
+            kit::table_kit().configure(serde_json::json!({ "table": { "fullWidth": true } })),
             crate::mermaid::extension(),
             crate::toc::extension(),
             crate::ai_review::extension(),
@@ -213,6 +223,8 @@ impl Document {
         let manager = ExtensionManager::with_core(extensions).expect("starter kit");
         let schema = manager.schema().clone();
         let mut plugins = manager.plugins();
+        plugins.insert(0, crate::rich_autopair::plugin());
+        plugins.push(crate::rich_fold::plugin());
         plugins.push(crate::highlight::plugin());
         plugins.push(crate::callout::plugin());
         plugins.push(crate::math_nodes::plugin());
@@ -226,6 +238,8 @@ impl Document {
             session: EditorSession::new(
                 empty_state(&schema, &plugins),
                 crate::mermaid::node_views()
+                    .with("heading", crate::rich_fold::heading_view())
+                    .with("blockquote", crate::rich_fold::blockquote_view())
                     .with("toc", Arc::new(crate::toc::TocView))
                     .with("mathInline", Arc::new(crate::math_nodes::MathInlineView))
                     .with("mathBlock", Arc::new(crate::math_nodes::MathBlockView))
@@ -241,6 +255,7 @@ impl Document {
             latex_delims: Vec::new(),
             link_defs: Vec::new(),
             eol: Eol::Lf,
+            encoding: encoding_rs::UTF_8,
             disk_stamp: None,
             schema,
             plugins,
@@ -256,10 +271,18 @@ impl Document {
         Ok(doc)
     }
 
+    /// 构建只读预览文档：与正式文档同路径上下文，但只用于渲染。
+    pub fn preview(path: Option<PathBuf>, raw: String) -> Result<Self, String> {
+        let mut doc = Self::new();
+        doc.apply_text(path, raw)?;
+        Ok(doc)
+    }
+
     pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
-        let raw =
-            fs::read_to_string(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+        let bytes = fs::read(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+        let (encoding, raw) = decode_bytes(&bytes);
         self.apply_text(Some(path.to_path_buf()), raw)?;
+        self.encoding = encoding;
         self.disk_stamp = disk_stamp(path);
         Ok(())
     }
@@ -280,6 +303,7 @@ impl Document {
         self.latex_delims = latex_delims;
         self.link_defs = link_defs;
         self.eol = eol;
+        self.encoding = encoding_rs::UTF_8;
         self.source_override = None;
         self.dirty = false;
         if self.path.is_none() {
@@ -300,7 +324,9 @@ impl Document {
             doc.dirty = true;
             return Ok(doc);
         }
+        let encoding = doc.encoding;
         doc.apply_text(on_disk.map(Path::to_path_buf), raw)?;
+        doc.encoding = encoding;
         doc.dirty = true;
         Ok(doc)
     }
@@ -424,7 +450,8 @@ impl Document {
             return Err("文件已在磁盘修改；请另存为或重新载入".into());
         }
         let text = self.current_markdown()?;
-        atomic_write(path, text.as_bytes())
+        let bytes = encode_text(&text, self.encoding)?;
+        atomic_write(path, &bytes)
             .map_err(|e| format!("保存 {} 失败：{e}", path.display()))?;
         self.path = Some(path.to_path_buf());
         self.disk_stamp = disk_stamp(path);
@@ -443,6 +470,35 @@ impl Document {
     }
 
     /// 磁盘版本是否已不同于上次读取/保存的版本。
+    pub fn eol(&self) -> Eol {
+        self.eol
+    }
+
+    /// 切换行尾符：富文本在序列化时统一换行，源码模式则同步已缓存的源码。
+    pub fn encoding_name(&self) -> &'static str {
+        self.encoding.name()
+    }
+
+    /// 切换保存编码：不改编辑期内存文本，下一次保存按新编码写盘。
+    pub fn set_encoding(&mut self, encoding: &'static encoding_rs::Encoding) {
+        if self.encoding.name() == encoding.name() {
+            return;
+        }
+        self.encoding = encoding;
+        self.dirty = true;
+    }
+
+    pub fn set_eol(&mut self, eol: Eol) {
+        if self.eol == eol {
+            return;
+        }
+        self.eol = eol;
+        if let Some(source) = &mut self.source_override {
+            *source = eol.normalize(source);
+        }
+        self.dirty = true;
+    }
+
     pub fn disk_changed(&self) -> bool {
         let Some(path) = &self.path else {
             return false;
@@ -504,6 +560,24 @@ impl Document {
                 .join("SoloMD")
                 .join("assets"),
         }
+    }
+
+    /// 修改指定位置节点的单个属性，用于公式与 Mermaid 的就地编辑。
+    pub fn set_node_attr(
+        &mut self,
+        pos: usize,
+        attr: &str,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        let state = self.session.state();
+        let mut tr = state.tr();
+        tr.set_node_attribute(pos, attr, value)
+            .map_err(|e| format!("更新节点失败：{e}"))?;
+        self.session
+            .dispatch(tr)
+            .map_err(|e| format!("更新节点失败：{e}"))?;
+        self.dirty = true;
+        Ok(())
     }
 
     /// 在当前选区插入一张图片；`src` 可以是绝对路径，保存时会转回相对路径。
@@ -572,8 +646,8 @@ impl Document {
         Ok(())
     }
 
-    /// 当前选区的纯文本与 HTML 片段（富文本剪贴板用）；无选区返回 None。
-    pub fn selection_html(&self) -> Option<(String, String)> {
+    /// 当前选区的纯文本与 Markdown（富文本剪贴板与复制 Markdown 用）。
+    fn selection_parts(&self) -> Option<(String, String)> {
         let state = self.session.state();
         let selection = state.selection();
         if selection.empty() {
@@ -594,8 +668,78 @@ impl Document {
         };
         let markdown = MarkdownFormat::default().serialize(&doc).ok()?;
         let markdown = crate::math_nodes::restore_markdown(&markdown);
+        Some((plain, markdown))
+    }
+
+    /// 当前选区的纯文本与 HTML 片段（富文本剪贴板用）；无选区返回 None。
+    pub fn selection_html(&self) -> Option<(String, String)> {
+        let (plain, markdown) = self.selection_parts()?;
         let html = crate::export::fragment_html(&markdown);
         Some((plain, html))
+    }
+
+    /// 当前选区的 Markdown 文本（复制为 Markdown 用）；无选区返回 None。
+    pub fn selection_markdown(&self) -> Option<String> {
+        self.selection_parts().map(|(_, markdown)| markdown)
+    }
+
+    /// 把当前 Markdown 过一遍解析与规范序列化；返回是否发生改动。
+    pub fn format_markdown(&mut self) -> Result<bool, String> {
+        let before = self.current_markdown()?;
+        let probe = Document::preview(self.path.clone(), before.clone())?;
+        let after = probe.current_markdown()?;
+        if comparable(&before) == comparable(&after) {
+            return Ok(false);
+        }
+        if self.source_override.is_some() {
+            self.set_source(after);
+        } else {
+            self.apply_source(&after)?;
+        }
+        Ok(true)
+    }
+
+    /// 折叠或展开光标所在的标题/Callout；光标在正文段落里时作用于所属标题。
+    pub fn toggle_fold_at_cursor(&mut self) -> bool {
+        let state = self.session.state();
+        let cursor = state.selection().from();
+        let doc = state.doc();
+        let mut pos = 0usize;
+        let mut last_heading = None;
+        let mut target = None;
+        for index in 0..doc.child_count() {
+            let child = doc.child(index);
+            let size = child.node_size();
+            let end = pos + size;
+            if cursor >= pos && cursor <= end {
+                let kind = child.ty().name();
+                target = if kind == "heading" {
+                    Some(pos)
+                } else if kind == "blockquote"
+                    && crate::callout::kind_of(&child.text_content()).is_some()
+                {
+                    Some(pos)
+                } else {
+                    last_heading
+                };
+                break;
+            }
+            if child.ty().name() == "heading" {
+                last_heading = Some(pos);
+            }
+            pos = end;
+        }
+        let Some(target) = target else {
+            return false;
+        };
+        let state = self.session.state();
+        let mut tr = state.tr();
+        tr.set_meta(
+            "solomd-fold-toggle",
+            serde_json::json!({ "toggle": target as u64 }),
+        );
+        tr.set_add_to_history(false);
+        self.session.dispatch(tr).is_ok()
     }
 
     /// 把查找条件写进编辑器状态；匹配高亮由 search 插件按这些条件画。
@@ -757,10 +901,11 @@ impl Document {
             self.dirty = true;
             return;
         };
-        let Ok(disk) = std::fs::read_to_string(&path) else {
+        let Ok(bytes) = std::fs::read(&path) else {
             self.dirty = true;
             return;
         };
+        let (_, disk) = decode_bytes(&bytes);
         let mine = self.current_markdown().unwrap_or_default();
         self.dirty = comparable(&disk) != comparable(&mine);
         if !self.dirty {
@@ -849,6 +994,35 @@ fn empty_state(schema: &Schema, plugins_defs: &[Plugin]) -> EditorState {
             .plugins(plugins),
     )
     .expect("empty editor state")
+}
+
+/// 解码磁盘字节：合法 UTF-8 直接采用，否则用 chardetng 猜测（中文常见 GBK）。
+fn decode_bytes(bytes: &[u8]) -> (&'static encoding_rs::Encoding, String) {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (
+            encoding_rs::UTF_8,
+            text.strip_prefix('\u{feff}').unwrap_or(text).to_string(),
+        );
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(bytes, true);
+    let encoding = detector.guess(None, true);
+    let (text, _, _) = encoding.decode(bytes);
+    (encoding, text.into_owned())
+}
+
+fn encode_text(
+    text: &str,
+    encoding: &'static encoding_rs::Encoding,
+) -> Result<Vec<u8>, String> {
+    if encoding.name() == "UTF-8" {
+        return Ok(text.as_bytes().to_vec());
+    }
+    let (bytes, _, had_errors) = encoding.encode(text);
+    if had_errors {
+        return Err(format!("文档包含无法用 {} 保存的字符", encoding.name()));
+    }
+    Ok(bytes.into_owned())
 }
 
 fn strip_bom(text: &str) -> String {
@@ -1030,6 +1204,79 @@ mod tests {
         let doc = Document::new();
         assert_eq!(doc.front_matter, "");
         assert!(doc.session.state().doc().child_count() == 1);
+    }
+
+    #[test]
+    fn table_is_configured_full_width() {
+        let doc = Document::new();
+        let table = doc.schema.node_type("table").expect("table node");
+        assert_eq!(
+            table
+                .spec()
+                .extra
+                .get("fullWidth")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            table
+                .spec()
+                .extra
+                .get("resizable")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn format_markdown_normalizes_source_mode() {
+        let mut doc = Document::new();
+        doc.apply_text(None, "# 标题\n\n正文\n".into()).unwrap();
+        doc.set_source("# 标题\n\n\n\n正文\n".into());
+        let changed = doc.format_markdown().unwrap();
+        assert!(changed);
+        let out = doc.current_markdown().unwrap();
+        assert!(!out.contains("\n\n\n\n"));
+        assert!(out.contains("# 标题"));
+    }
+
+    #[test]
+    fn set_node_attr_updates_math_tex() {
+        let mut doc = Document::new();
+        doc.apply_text(None, "$$\nx^2\n$$\n".into()).unwrap();
+        doc.set_node_attr(0, "tex", serde_json::json!("x^3"))
+            .unwrap();
+        let saved = doc.current_markdown().unwrap();
+        assert!(saved.contains("x^3"));
+    }
+
+    #[test]
+    fn switching_line_endings_rewrites_saved_text() {
+        let path = temp_path("eol-switch");
+        fs::write(&path, "a\nb\n").unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        assert_eq!(doc.eol(), Eol::Lf);
+        doc.set_eol(Eol::Crlf);
+        assert!(doc.dirty);
+        doc.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\r\nb\r\n");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gbk_file_is_detected_and_saved_back_in_gbk() {
+        let path = temp_path("gbk");
+        let (bytes, _, _) = encoding_rs::GBK.encode("# 中文标题\n正文\n");
+        fs::write(&path, &bytes).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        assert_eq!(doc.encoding_name(), "GBK");
+        doc.replace_plain(0, 0, "新增").ok();
+        doc.save().unwrap();
+        let saved = fs::read(&path).unwrap();
+        let (text, _, _) = encoding_rs::GBK.decode(&saved);
+        assert!(text.contains("中文标题"));
+        assert!(!saved.is_empty() && std::str::from_utf8(&saved).is_err());
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
